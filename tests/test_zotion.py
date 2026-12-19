@@ -628,7 +628,7 @@ def _fake_cayw(picked, front_file=None):
     return f"http://127.0.0.1:{port}/better-bibtex/cayw", calls
 
 
-def _run_script(tmp_path, cayw, zotion_url, keystrokes_allowed=True, focus_returns=True):
+def _run_script(tmp_path, cayw, zotion_url, keystrokes_allowed=True, focus_returns=True, clipboard_works=True):
     import subprocess, os
     from importlib.resources import files
     script = tmp_path / "zotion-cite"
@@ -641,7 +641,15 @@ def _run_script(tmp_path, cayw, zotion_url, keystrokes_allowed=True, focus_retur
     # stand-ins for the macOS tools: they record what they were asked to do
     deny = "" if keystrokes_allowed else (
         'case "$2" in *keystroke*) echo "execution error: osascript is not allowed to send keystrokes. (1002)" >&2; exit 1;; esac\n')
-    (bin_ / "osascript").write_text('#!/bin/bash\nprintf "%s\\n---\\n" "$2" >> "' + str(log) + '"\n' + deny)
+    clip_fails = 'exit 1\n' if not clipboard_works else ''
+    (bin_ / "osascript").write_text(
+        '#!/bin/bash\n'
+        'if [ "$1" = "-l" ]; then\n'                  # the clipboard call: -l JavaScript -e JS html text
+        '  case "$4" in *NSPasteboardTypeHTML*) ;; *) exit 9;; esac\n'
+        '  ' + clip_fails +
+        '  printf "CLIPBOARD html=%s\\nCLIPBOARD text=%s\\n---\\n" "$5" "$6" >> "' + str(log) + '"; echo ok; exit 0\n'
+        'fi\n'
+        'printf "%s\\n---\\n" "$2" >> "' + str(log) + '"\n' + deny)
     (bin_ / "lsappinfo").write_text('#!/bin/bash\nif [ "$1" = front ]; then echo "ASN:0x0-0x1:"; '
                                     'else echo "\\"CFBundleIdentifier\\"=\\"$(cat ' + str(front) + ')\\""; fi\n')
     (bin_ / "open").write_text('#!/bin/bash\nprintf "open %s\\n---\\n" "$*" >> "' + str(log) + '"\n'
@@ -667,10 +675,12 @@ def test_hotkey_script_end_to_end(tmp_path, monkeypatch):
     assert r.returncode == 0, r.stderr
     assert calls[1]["format"] == ["pandoc"] and calls[1]["brackets"] == ["1"]
     steps = log.split("\n---\n")
-    clip = next(s for s in steps if s.startswith("set the clipboard to «data HTML"))
-    html = bytes.fromhex(clip.removeprefix("set the clipboard to «data HTML").removesuffix("»")).decode()
-    assert html.startswith('<meta charset="utf-8">(<a href="https://doi.org/10.1000/xyz#zotero-AAAA1111">')
+    clip = next(s for s in steps if s.startswith("CLIPBOARD html="))
+    html = clip.split("\n")[0].removeprefix("CLIPBOARD html=")
+    text = clip.split("\n")[1].removeprefix("CLIPBOARD text=")
+    assert html.startswith('(<a href="https://doi.org/10.1000/xyz#zotero-AAAA1111">Pascual &amp; Cascante Vega, 2020</a>')
     assert html.endswith('Anderson, 1991</a>, p. 4)')
+    assert text == "(Pascual & Cascante Vega, 2020; Anderson, 1991, p. 4)"        # plain copy too
     assert "open -b notion.id" in steps                                          # back to Notion
     assert steps.index("open -b notion.id") < next(i for i, x in enumerate(steps) if "keystroke" in x)
     assert "pasted into notion.id" in (tmp_path / "cite.log").read_text(encoding="utf-8")
@@ -706,7 +716,7 @@ def test_hotkey_script_without_keystroke_permission(tmp_path, monkeypatch):
     cayw, _ = _fake_cayw("[@pascual2020]")
     r, log = _run_script(tmp_path, cayw, f"http://127.0.0.1:{port}", keystrokes_allowed=False)
     assert r.returncode == 0 and "not allowed" not in r.stderr        # no scary error
-    assert "set the clipboard to" in log                              # citation is on the clipboard
+    assert "CLIPBOARD text=(Pascual & Cascante Vega, 2020)" in log    # citation is on the clipboard
     assert "Citation copied: press Command-V" in log                  # and you're told what to do
 
 
@@ -720,3 +730,44 @@ def test_hotkey_script_when_notion_cannot_be_refocused(tmp_path, monkeypatch):
     assert r.returncode == 0
     assert "keystroke" not in log                      # never paste into the wrong app
     assert "click where it goes and press Command-V" in log
+
+
+def test_hotkey_script_clipboard_fallback(tmp_path, monkeypatch):
+    """If the formatted copy fails, the plain citation is still copied."""
+    import threading
+    zot, lib = _lib(tmp_path, monkeypatch)
+    port, poke = _free_port(), threading.Event()
+    z.start_local_server(port, {"lib": lib, "refs": {}}, zot, poke)
+    cayw, _ = _fake_cayw("[@pascual2020]", tmp_path / "front.txt")
+    r, log = _run_script(tmp_path, cayw, f"http://127.0.0.1:{port}", clipboard_works=False)
+    assert r.returncode == 0
+    assert (tmp_path / "pbcopy.txt").read_text(encoding="utf-8") == "(Pascual & Cascante Vega, 2020)"
+    assert 'keystroke "v"' in log
+
+
+def test_local_server_plain_text(tmp_path, monkeypatch):
+    import threading, urllib.request, urllib.parse
+    zot, lib = _lib(tmp_path, monkeypatch)
+    port = _free_port()
+    z.start_local_server(port, {"lib": lib, "refs": {}}, zot, threading.Event())
+    url = f"http://127.0.0.1:{port}/cite.txt?cite=" + urllib.parse.quote("[@pascual2020; @anderson1991, p. 4]")
+    assert urllib.request.urlopen(url, timeout=5).read().decode() == "(Pascual & Cascante Vega, 2020; Anderson, 1991, p. 4)"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs macOS's real clipboard")
+def test_clipboard_code_on_real_macos():
+    """Runs the script's own clipboard code through the real osascript, then reads
+    the clipboard back: plain text with pbpaste, formatted text as HTML."""
+    import re as _re, subprocess
+    from importlib.resources import files
+    sh = files("zotion").joinpath("zotion-cite.sh").read_text(encoding="utf-8")
+    js = _re.search(r"CLIPJS='(.*?)'\n", sh, _re.S).group(1)
+    html = '(<a href="https://doi.org/x#zotero-AAAA1111">García-Carreras et al., 2022</a>)'
+    text = "(García-Carreras et al., 2022)"
+    r = subprocess.run(["osascript", "-l", "JavaScript", "-e", js, html, text], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert subprocess.run(["pbpaste"], capture_output=True, text=True).stdout == text
+    back = subprocess.run(["osascript", "-l", "JavaScript", "-e",
+                           'ObjC.import("AppKit"); ObjC.unwrap($.NSPasteboard.generalPasteboard.stringForType($.NSPasteboardTypeHTML))'],
+                          capture_output=True, text=True)
+    assert back.stdout.strip() == html

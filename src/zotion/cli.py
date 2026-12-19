@@ -480,6 +480,7 @@ def citation_html(raw: str, lib: Library, link_for) -> str | None:
 def start_local_server(port: int, shared: dict, zot: "Zotero", poke) -> bool:
     """A tiny server on this Mac only (127.0.0.1) for the instant-citation hotkey:
       /cite.html?cite=[@key]  formatted, linked citation from the library in memory
+      /cite.txt?cite=[@key]   the same as plain text
       /poke                   check recently edited pages right away
       /ping                   is zotion running?"""
     import threading
@@ -497,13 +498,15 @@ def start_local_server(port: int, shared: dict, zot: "Zotero", poke) -> bool:
         def do_GET(self):
             u = urlparse(self.path)
             q = parse_qs(u.query)
-            if u.path == "/cite.html":
+            if u.path in ("/cite.html", "/cite.txt"):
                 link_for = lambda item: cite_link(item, shared["refs"], zot)
                 out = citation_html(q.get("cite", [""])[0], shared["lib"], link_for)
-                if out:
-                    self._send(200, out.encode(), "text/html; charset=utf-8")
-                else:
+                if not out:
                     self._send(404, b"unknown key")
+                elif u.path == "/cite.html":
+                    self._send(200, out.encode(), "text/html; charset=utf-8")
+                else:                                  # same citation, without the links
+                    self._send(200, html.unescape(re.sub(r"<[^>]+>", "", out)).encode())
             elif u.path == "/poke":
                 poke.set()
                 self._send(204)
@@ -1207,6 +1210,15 @@ def install_cite_script() -> Path:
 
 def cmd_install_hotkey(cfg: Config, args):
     path = install_cite_script()
+    try:
+        s = requests.Session()
+        s.trust_env = False
+        ok = s.get(f"http://127.0.0.1:{cfg.local_port}/cite.txt?cite=", timeout=2).status_code == 404
+    except requests.RequestException:
+        ok = False
+    if not ok:
+        print("! The zotion service isn't running this version yet, so citations would come out as [@key].\n"
+              "  Run:  zotion uninstall-service && zotion install-service\n")
     print(f"""Installed {path}
 
 Give it a keyboard shortcut (one time, about a minute):

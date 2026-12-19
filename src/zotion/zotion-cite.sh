@@ -15,8 +15,19 @@ ZOTION="${ZOTION_URL:-http://127.0.0.1:23120}"
 OSASCRIPT="${ZOTION_OSASCRIPT:-osascript}"
 LOG="${ZOTION_CITE_LOG:-$HOME/Library/Logs/zotion-cite.log}"
 
+mkdir -p "$(dirname "$LOG")" 2>/dev/null
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG" 2>/dev/null; }
 say() { "$OSASCRIPT" -e "display notification \"$1\" with title \"zotion\"" >/dev/null 2>&1; }
+
+# Puts a citation on the clipboard twice: formatted with links, and as plain text.
+CLIPJS='ObjC.import("AppKit");
+function run(argv) {
+  var pb = $.NSPasteboard.generalPasteboard;
+  pb.clearContents;
+  pb.setStringForType($(argv[0]), $.NSPasteboardTypeHTML);
+  pb.setStringForType($(argv[1]), $.NSPasteboardTypeString);
+  return "ok";
+}'
 
 # Which app is in front, by bundle id. lsappinfo asks macOS directly, so it needs
 # no "control other apps" permission (System Events would).
@@ -55,11 +66,16 @@ if [ -z "$picked" ]; then        # picker closed without choosing anything
 fi
 
 html=$(curl -s -f -m 2 --get --data-urlencode "cite=$picked" "$ZOTION/cite.html")
-if [ -n "$html" ]; then
-  hex=$(printf '%s' "<meta charset=\"utf-8\">$html" | od -An -v -tx1 | tr -d ' \n')
-  lq=$(printf '\302\253'); rq=$(printf '\302\273')   # AppleScript's chevrons, kept out of this file
-  "$OSASCRIPT" -e "set the clipboard to ${lq}data HTML$hex${rq}" >/dev/null
-  log "clipboard: formatted citation $html"
+text=$(curl -s -f -m 2 --get --data-urlencode "cite=$picked" "$ZOTION/cite.txt")
+if [ -n "$html" ] && [ -n "$text" ]; then
+  # Put both kinds on the clipboard: formatted with links (Notion, Docs, Mail) and
+  # plain text (everything else). AppKit through osascript's JavaScript; no Python.
+  if out=$("$OSASCRIPT" -l JavaScript -e "$CLIPJS" "$html" "$text" 2>&1); then
+    log "clipboard: $text"
+  else
+    printf '%s' "$text" | pbcopy
+    log "clipboard: formatted copy failed ($out), copied plain text $text"
+  fi
 else
   printf '%s' "$picked" | pbcopy  # zotion not running: paste [@key] and let it format later
   log "clipboard: zotion service not answering at $ZOTION, pasting $picked as text"
