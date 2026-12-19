@@ -16,42 +16,76 @@ Anderson, R. (1991). Ecology. …
 Pascual, M., & Cascante Vega, J. (2020). Climate drivers of dengue. PNAS. https://doi.org/…
 ```
 
-## Install
+## Install (step by step, macOS)
 
-Python 3.11 or newer:
+**1. Install the package**
 
 ```bash
+conda create -n zotion python=3.12 -y
+conda activate zotion
 pip install git+https://github.com/ChaosDonkey06/zotion
 ```
 
-To keep it in its own conda environment:
+No conda? Any Python 3.11+ works: `pip install git+https://github.com/ChaosDonkey06/zotion`.
+If the repository is private, pip asks for your GitHub login; with SSH keys set up,
+use `pip install git+ssh://git@github.com/ChaosDonkey06/zotion` instead.
+
+**2. Get your keys**
+
+- **Zotero:** go to https://www.zotero.org/settings/keys and click
+  *Create new private key* (read-only is enough). Note your numeric **userID**
+  on the same page. Your library must be syncing to zotero.org.
+- **Notion:** go to https://www.notion.so/my-integrations, create a new internal
+  integration, and copy its secret. Then open the top-level page that holds your
+  writing, click **••• → Connections**, and add the integration. Every page inside
+  it is covered, including pages you create later.
+
+**3. Create the config file**
 
 ```bash
-conda create -n zotion python=3.12 -y && conda activate zotion
-pip install git+https://github.com/ChaosDonkey06/zotion
+mkdir -p ~/.config/zotion
+open -e ~/.config/zotion/config.toml
 ```
 
-## Setup (5 minutes)
+Paste this into the file, fill in your own values, and save
+(all options are in [`zotion.example.toml`](zotion.example.toml)):
 
-1. **Zotero key**: go to https://www.zotero.org/settings/keys, create a private key
-   (read-only is enough), and note your numeric *userID* on the same page.
-   Your library must be syncing to zotero.org.
-2. **Notion integration**: go to https://www.notion.so/my-integrations, make a new internal
-   integration, and copy the secret. Then, on each page you want to cite in (or on a
-   parent page, which covers all its children), open **••• → Connections** and add
-   the integration.
-3. **Config**: copy [`zotion.example.toml`](zotion.example.toml) to
-   `~/.config/zotion/config.toml` (or `zotion.toml` in the folder you run from)
-   and fill in the keys:
-   ```bash
-   mkdir -p ~/.config/zotion
-   curl -L https://raw.githubusercontent.com/ChaosDonkey06/zotion/main/zotion.example.toml -o ~/.config/zotion/config.toml
-   open -e ~/.config/zotion/config.toml
-   ```
-4. Check it works: `zotion find dengue` should list papers from your library.
-5. Optional, for a references database:
-   `zotion setup --parent <notion page url>`, then paste the printed id
-   into `notion_database_id`.
+```toml
+zotero_api_key      = "your-zotero-key"
+zotero_library_id   = "your-userID"
+zotero_library_type = "user"
+notion_token        = "your-notion-secret"
+style               = "apa"
+```
+
+A `zotion.toml` in the folder you run from also works and takes priority.
+
+**4. Check it works**
+
+```bash
+zotion find pascual
+```
+
+Use any word in your library: an author, a title word. If papers come back,
+each with the `@citekey` to type, the Zotero connection works. Use the same
+command later whenever you need a paper's citekey.
+
+**5. Turn on live mode**
+
+```bash
+zotion install-service
+```
+
+From then on, type `[@citekey]` in any connected Notion page. About a minute
+after you stop typing in that paragraph, it becomes a formatted citation and the
+References section at the bottom updates. The service starts by itself whenever
+you log in.
+
+**If something goes wrong:** `tail -f ~/Library/Logs/zotion.log` shows what the
+service is doing, and `zotion uninstall-service` turns it off.
+
+**Optional, a references database:** `zotion setup --parent <notion page url>`
+creates one; paste the printed id into `notion_database_id` and run `zotion sync`.
 
 ## Use
 
