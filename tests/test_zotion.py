@@ -600,8 +600,9 @@ def test_local_server(tmp_path, monkeypatch):
     assert poke.wait(2)
 
 
-def _fake_cayw(picked):
-    """A stand-in for Better BibTeX's Cite-as-you-Write endpoint."""
+def _fake_cayw(picked, front_file=None):
+    """A stand-in for Better BibTeX's Cite-as-you-Write endpoint. While you pick,
+    Zotero comes to the front (written to front_file, like the real thing)."""
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from urllib.parse import parse_qs, urlparse
@@ -612,6 +613,8 @@ def _fake_cayw(picked):
             q = parse_qs(urlparse(self.path).query)
             calls.append(q)
             body = b"ready" if "probe" in q else picked.encode()
+            if "probe" not in q and front_file is not None:
+                front_file.write_text("org.zotero.zotero")
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -625,7 +628,7 @@ def _fake_cayw(picked):
     return f"http://127.0.0.1:{port}/better-bibtex/cayw", calls
 
 
-def _run_script(tmp_path, cayw, zotion_url, keystrokes_allowed=True):
+def _run_script(tmp_path, cayw, zotion_url, keystrokes_allowed=True, focus_returns=True):
     import subprocess, os
     from importlib.resources import files
     script = tmp_path / "zotion-cite"
@@ -633,19 +636,24 @@ def _run_script(tmp_path, cayw, zotion_url, keystrokes_allowed=True):
     script.chmod(0o755)
     bin_ = tmp_path / "bin"
     bin_.mkdir(exist_ok=True)
-    log = tmp_path / "osa.log"
+    log, front = tmp_path / "osa.log", tmp_path / "front.txt"
+    front.write_text("notion.id")                      # you're typing in Notion
     # stand-ins for the macOS tools: they record what they were asked to do
     deny = "" if keystrokes_allowed else (
         'case "$2" in *keystroke*) echo "execution error: osascript is not allowed to send keystrokes. (1002)" >&2; exit 1;; esac\n')
-    (bin_ / "osascript").write_text('#!/bin/bash\nprintf "%s\\n---\\n" "$2" >> "' + str(log) + '"\n'
-                                    'case "$2" in *frontmost*) echo notion.id;; esac\n' + deny)
+    (bin_ / "osascript").write_text('#!/bin/bash\nprintf "%s\\n---\\n" "$2" >> "' + str(log) + '"\n' + deny)
+    (bin_ / "lsappinfo").write_text('#!/bin/bash\nif [ "$1" = front ]; then echo "ASN:0x0-0x1:"; '
+                                    'else echo "\\"CFBundleIdentifier\\"=\\"$(cat ' + str(front) + ')\\""; fi\n')
+    (bin_ / "open").write_text('#!/bin/bash\nprintf "open %s\\n---\\n" "$*" >> "' + str(log) + '"\n'
+                               + ('echo "$2" > "' + str(front) + '"\n' if focus_returns else ""))
     (bin_ / "pbcopy").write_text('#!/bin/bash\ncat > "' + str(tmp_path / "pbcopy.txt") + '"\n')
-    for f in ("osascript", "pbcopy"):
+    for f in ("osascript", "lsappinfo", "open", "pbcopy"):
         (bin_ / f).chmod(0o755)
-    env = dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", ZOTION_CAYW=cayw, ZOTION_URL=zotion_url)
+    env = dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", ZOTION_CAYW=cayw, ZOTION_URL=zotion_url,
+               ZOTION_CITE_LOG=str(tmp_path / "cite.log"))
     env.pop("http_proxy", None); env.pop("HTTP_PROXY", None)
     env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
-    r = subprocess.run([str(script)], env=env, capture_output=True, text=True, timeout=20)
+    r = subprocess.run([str(script)], env=env, capture_output=True, text=True, timeout=30)
     return r, (log.read_text(encoding="utf-8") if log.exists() else "")
 
 
@@ -654,7 +662,7 @@ def test_hotkey_script_end_to_end(tmp_path, monkeypatch):
     zot, lib = _lib(tmp_path, monkeypatch)
     port, poke = _free_port(), threading.Event()
     z.start_local_server(port, {"lib": lib, "refs": {}}, zot, poke)
-    cayw, calls = _fake_cayw("[@pascual2020; @anderson1991, p. 4]")
+    cayw, calls = _fake_cayw("[@pascual2020; @anderson1991, p. 4]", tmp_path / "front.txt")
     r, log = _run_script(tmp_path, cayw, f"http://127.0.0.1:{port}")
     assert r.returncode == 0, r.stderr
     assert calls[1]["format"] == ["pandoc"] and calls[1]["brackets"] == ["1"]
@@ -663,7 +671,9 @@ def test_hotkey_script_end_to_end(tmp_path, monkeypatch):
     html = bytes.fromhex(clip.removeprefix("set the clipboard to «data HTML").removesuffix("»")).decode()
     assert html.startswith('<meta charset="utf-8">(<a href="https://doi.org/10.1000/xyz#zotero-AAAA1111">')
     assert html.endswith('Anderson, 1991</a>, p. 4)')
-    assert any('tell application id "notion.id" to activate' in s for s in steps)   # back to Notion
+    assert "open -b notion.id" in steps                                          # back to Notion
+    assert steps.index("open -b notion.id") < next(i for i, x in enumerate(steps) if "keystroke" in x)
+    assert "pasted into notion.id" in (tmp_path / "cite.log").read_text(encoding="utf-8")
     assert any('keystroke "v" using command down' in s for s in steps)            # pasted
     assert poke.wait(3)                                                           # References nudged
 
@@ -698,3 +708,15 @@ def test_hotkey_script_without_keystroke_permission(tmp_path, monkeypatch):
     assert r.returncode == 0 and "not allowed" not in r.stderr        # no scary error
     assert "set the clipboard to" in log                              # citation is on the clipboard
     assert "Citation copied: press Command-V" in log                  # and you're told what to do
+
+
+def test_hotkey_script_when_notion_cannot_be_refocused(tmp_path, monkeypatch):
+    import threading
+    zot, lib = _lib(tmp_path, monkeypatch)
+    port, poke = _free_port(), threading.Event()
+    z.start_local_server(port, {"lib": lib, "refs": {}}, zot, poke)
+    cayw, _ = _fake_cayw("[@pascual2020]", tmp_path / "front.txt")   # Zotero takes focus and keeps it
+    r, log = _run_script(tmp_path, cayw, f"http://127.0.0.1:{port}", focus_returns=False)
+    assert r.returncode == 0
+    assert "keystroke" not in log                      # never paste into the wrong app
+    assert "click where it goes and press Command-V" in log

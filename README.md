@@ -192,7 +192,9 @@ It prints four one-time steps: in the **Shortcuts** app, make a shortcut that ru
 the installed script, and give it a keyboard shortcut such as ⌃⌥C. To let it paste
 for you, add `/usr/bin/osascript` under System Settings → Privacy & Security →
 Accessibility (click +, press ⌘⇧G, type the path). Without that permission the
-citation is still copied, and a notification tells you to press ⌘V.
+citation is still copied, and a notification tells you to press ⌘V. If a
+citation ever doesn't appear, `~/Library/Logs/zotion-cite.log` says which step
+stopped.
 
 Needs Zotero open with Better BibTeX, and the zotion service running
 (`zotion install-service`). If the service isn't running, the shortcut pastes
