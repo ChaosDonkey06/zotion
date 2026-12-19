@@ -65,6 +65,7 @@ class Config:
     references_list: str = "numbered"                 # "numbered", "bulleted" or "plain"
     better_bibtex: bool = True                        # read Better BibTeX keys from the Zotero app
     better_bibtex_url: str = "http://127.0.0.1:23119/better-bibtex/json-rpc"
+    local_port: int = 23120                           # instant-citation hotkey talks to zotion here
     watch_pages: list = field(default_factory=list)   # empty = every page shared with the integration
     cache_dir: Path = field(default_factory=lambda: Path.home() / ".cache" / "zotion")
     source_path: Path | None = None
@@ -450,6 +451,77 @@ def split_search(raw: str) -> tuple[str, str | None]:
         q, loc = raw.split(",", 1)
         return q.strip(), loc.strip() or None
     return raw.strip(), None
+
+
+def citation_html(raw: str, lib: Library, link_for) -> str | None:
+    """'[@a; @b, p. 4]' -> '(<a href=…>A, 2020</a>; <a href=…>B, 2021</a>, p. 4)'.
+    Each author-year piece links to its paper (with the #zotero-KEY marker), so the
+    References section picks it up. None if any key is unknown."""
+    m = BRACKET.fullmatch(raw.strip())
+    parsed = parse_bracket(m.group(1), lib) if m else None
+    if not parsed:
+        return None
+    parts, missing = parsed
+    if missing or not parts:
+        return None
+    pieces = []
+    for prefix, sup, item, loc in parts:
+        a, y = _split_citation(item.get("citation") or "")
+        label = y if sup else (f"{a}, {y}" if y else a)
+        piece = f'<a href="{html.escape(link_for(item), quote=True)}">{html.escape(label)}</a>'
+        if prefix:
+            piece = f"{html.escape(prefix)} {piece}"
+        if loc:
+            piece += f", {html.escape(loc)}"
+        pieces.append(piece)
+    return "(" + "; ".join(pieces) + ")"
+
+
+def start_local_server(port: int, shared: dict, zot: "Zotero", poke) -> bool:
+    """A tiny server on this Mac only (127.0.0.1) for the instant-citation hotkey:
+      /cite.html?cite=[@key]  formatted, linked citation from the library in memory
+      /poke                   check recently edited pages right away
+      /ping                   is zotion running?"""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code, body=b"", ctype="text/plain; charset=utf-8"):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            q = parse_qs(u.query)
+            if u.path == "/cite.html":
+                link_for = lambda item: cite_link(item, shared["refs"], zot)
+                out = citation_html(q.get("cite", [""])[0], shared["lib"], link_for)
+                if out:
+                    self._send(200, out.encode(), "text/html; charset=utf-8")
+                else:
+                    self._send(404, b"unknown key")
+            elif u.path == "/poke":
+                poke.set()
+                self._send(204)
+            elif u.path == "/ping":
+                self._send(200, b"zotion")
+            else:
+                self._send(404)
+
+        def log_message(self, *a):
+            pass
+
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as e:
+        log(f"instant-citation server not started on port {port}: {e}")
+        return False
+    threading.Thread(target=srv.serve_forever, daemon=True, name="zotion-local").start()
+    return True
 
 
 def rewrite_rich_text(rich: list[dict], lib: Library, link_for, picked: dict | None = None,
@@ -1015,6 +1087,9 @@ def cmd_watch(cfg: Config, args):
             except (requests.RequestException, SystemExit) as e:
                 log(f"library refresh failed (will retry): {e}")
     threading.Thread(target=refresher, daemon=True, name="zotion-refresh").start()
+    poke = threading.Event()
+    if start_local_server(cfg.local_port, shared, zot, poke):
+        log(f"instant citations: listening on 127.0.0.1:{cfg.local_port}")
 
     while True:
         started = time.time()
@@ -1032,6 +1107,11 @@ def cmd_watch(cfg: Config, args):
                 for ref in cfg.watch_pages:              # listed pages are always hot
                     hot.setdefault(notion_id(ref), {"title": ""})["until"] = now + hot_for
                 last_discover = now
+
+            if poke.is_set():                            # a citation was just pasted somewhere
+                poke.clear()
+                for w in warm.values():
+                    w["next"] = 0.0
 
             # warm pages: one read of the top-level blocks; any change makes the page hot
             spacing = args.warm_every * max(1.0, len(warm) / 5)    # stays under ~1 call/s
@@ -1112,6 +1192,35 @@ def cmd_watch(cfg: Config, args):
             return
 
 
+CITE_SCRIPT = Path.home() / ".local" / "bin" / "zotion-cite"
+
+
+def install_cite_script() -> Path:
+    """Copy the instant-citation shell script to ~/.local/bin/zotion-cite."""
+    from importlib.resources import files
+    CITE_SCRIPT.parent.mkdir(parents=True, exist_ok=True)
+    CITE_SCRIPT.write_text(files("zotion").joinpath("zotion-cite.sh").read_text())
+    CITE_SCRIPT.chmod(0o755)
+    return CITE_SCRIPT
+
+
+def cmd_install_hotkey(cfg: Config, args):
+    path = install_cite_script()
+    print(f"""Installed {path}
+
+Give it a keyboard shortcut (one time, about a minute):
+  1. Open the Shortcuts app and click + to make a new shortcut. Name it "Insert citation".
+  2. Search the actions for "Run Shell Script" and add it. Replace its text with:
+         "{path}"
+  3. Click the (i) Details button, then "Add Keyboard Shortcut", and press e.g. Control-Option-C.
+  4. The first time you use it, macOS asks to let Shortcuts control your computer
+     (to paste). Allow it in System Settings → Privacy & Security → Accessibility.
+
+Then, in Notion: put the cursor where the citation goes, press the shortcut, type a
+few words in Zotero's search bar, press Enter. The citation appears right away.
+Keep `zotion install-service` running so citations are formatted and linked.""")
+
+
 LABEL = "com.zotion.watch"
 
 
@@ -1122,6 +1231,7 @@ def cmd_install_service(cfg: Config, args):
     import subprocess
     if not cfg.source_path:
         sys.exit("Put your settings in zotion.toml first, so the service can find them.")
+    install_cite_script()                     # keep the hotkey script in step with this version
     plist = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
     logf = Path.home() / "Library/Logs/zotion.log"
     prog = [sys.executable, "-m", "zotion", "--config", str(cfg.source_path),
@@ -1290,6 +1400,9 @@ def main(argv=None):
     s.add_argument("--fast", type=float, default=1)
     s.add_argument("--quiet", type=float, default=2)
     s.set_defaults(fn=cmd_install_service)
+
+    s = sub.add_parser("install-hotkey", help="macOS: instant citations from Zotero's picker with a keyboard shortcut")
+    s.set_defaults(fn=cmd_install_hotkey)
 
     s = sub.add_parser("uninstall-service", help="macOS: stop and remove the background service")
     s.set_defaults(fn=cmd_uninstall_service)

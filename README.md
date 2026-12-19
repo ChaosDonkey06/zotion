@@ -176,6 +176,28 @@ switch this off, set `better_bibtex = false` in the config.
 - Synced blocks and sub-pages aren't scanned. Toggles, columns and callouts are.
 - Notion allows ~3 requests/second, so a long page with many citations takes a few seconds.
 
+## Instant citations: a keyboard shortcut, like the Word plugin
+
+Press a shortcut in Notion (or any app), pick papers in Zotero's citation search
+bar, press Enter, and the formatted citation appears at your cursor immediately:
+**(García-Carreras et al., 2022)**, linked to the paper. The References section
+updates a second or two later. Nothing waits on Notion, and the shortcut itself is
+a small shell script (curl + AppleScript), not Python.
+
+```bash
+zotion install-hotkey
+```
+
+It prints four one-time steps: in the **Shortcuts** app, make a shortcut that runs
+the installed script, and give it a keyboard shortcut such as ⌃⌥C. The first use
+asks to let Shortcuts paste for you (System Settings → Privacy & Security →
+Accessibility).
+
+Needs Zotero open with Better BibTeX, and the zotion service running
+(`zotion install-service`). If the service isn't running, the shortcut pastes
+`[@key]` instead and zotion formats it later. The shortcut uses the clipboard to
+paste, so it replaces whatever you had copied.
+
 ## Live mode: citations format themselves while you write
 
 ```bash

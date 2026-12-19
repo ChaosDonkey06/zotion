@@ -549,3 +549,138 @@ def test_better_bibtex_zotero_closed(monkeypatch):
         raise z.requests.ConnectionError("refused")
     monkeypatch.setattr(z.requests.Session, "post", refuse)
     assert z.better_bibtex_keys(["AAAA1111"], "http://127.0.0.1:23119/better-bibtex/json-rpc") == {}
+
+
+# ----------------------------------------------------------------- instant citations (hotkey)
+
+def _lib(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "ITEMS", ITEMS + [EXTRA])
+    cfg = z.Config(zotero_api_key="k", zotero_library_id="1", cache_dir=tmp_path)
+    zot = FakeZotero(cfg)
+    return zot, zot.library_index()
+
+
+def test_citation_html(tmp_path, monkeypatch):
+    zot, lib = _lib(tmp_path, monkeypatch)
+    link = lambda it: f"https://doi.org/x#zotero-{it['key']}"
+    h = z.citation_html("[@pascual2020; @anderson1991, p. 4]", lib, link)
+    assert h == ('(<a href="https://doi.org/x#zotero-AAAA1111">Pascual &amp; Cascante Vega, 2020</a>; '
+                 '<a href="https://doi.org/x#zotero-BBBB2222">Anderson, 1991</a>, p. 4)')
+    assert z.citation_html("[see -@CCCC3333]", lib, link) == \
+        '(see <a href="https://doi.org/x#zotero-CCCC3333">2018</a>)'
+    assert z.citation_html("[@nobody]", lib, link) is None
+    assert z.citation_html("no citation", lib, link) is None
+
+
+def _free_port():
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def test_local_server(tmp_path, monkeypatch):
+    import threading, urllib.request, urllib.parse, urllib.error
+    zot, lib = _lib(tmp_path, monkeypatch)
+    port, poke = _free_port(), threading.Event()
+    assert z.start_local_server(port, {"lib": lib, "refs": {}}, zot, poke)
+    get = lambda path: urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5)
+    assert get("/ping").read() == b"zotion"
+    body = get("/cite.html?cite=" + urllib.parse.quote("[@pascual2020]")).read().decode()
+    assert body.startswith('(<a href="') and "#zotero-AAAA1111" in body
+    assert body.endswith("Pascual &amp; Cascante Vega, 2020</a>)")
+    try:
+        get("/cite.html?cite=" + urllib.parse.quote("[@nobody]"))
+        assert False, "expected 404"
+    except urllib.error.HTTPError as e:
+        assert e.code == 404
+    get("/poke")
+    assert poke.wait(2)
+
+
+def _fake_cayw(picked):
+    """A stand-in for Better BibTeX's Cite-as-you-Write endpoint."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+    calls = []
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            q = parse_qs(urlparse(self.path).query)
+            calls.append(q)
+            body = b"ready" if "probe" in q else picked.encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+    port = _free_port()
+    srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{port}/better-bibtex/cayw", calls
+
+
+def _run_script(tmp_path, cayw, zotion_url):
+    import subprocess, os
+    from importlib.resources import files
+    script = tmp_path / "zotion-cite"
+    script.write_text(files("zotion").joinpath("zotion-cite.sh").read_text())
+    script.chmod(0o755)
+    bin_ = tmp_path / "bin"
+    bin_.mkdir(exist_ok=True)
+    log = tmp_path / "osa.log"
+    # stand-ins for the macOS tools: they record what they were asked to do
+    (bin_ / "osascript").write_text('#!/bin/bash\nprintf "%s\\n---\\n" "$2" >> "' + str(log) + '"\n'
+                                    'case "$2" in *frontmost*) echo notion.id;; esac\n')
+    (bin_ / "pbcopy").write_text('#!/bin/bash\ncat > "' + str(tmp_path / "pbcopy.txt") + '"\n')
+    for f in ("osascript", "pbcopy"):
+        (bin_ / f).chmod(0o755)
+    env = dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", ZOTION_CAYW=cayw, ZOTION_URL=zotion_url)
+    env.pop("http_proxy", None); env.pop("HTTP_PROXY", None)
+    env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
+    r = subprocess.run([str(script)], env=env, capture_output=True, text=True, timeout=20)
+    return r, (log.read_text() if log.exists() else "")
+
+
+def test_hotkey_script_end_to_end(tmp_path, monkeypatch):
+    import threading
+    zot, lib = _lib(tmp_path, monkeypatch)
+    port, poke = _free_port(), threading.Event()
+    z.start_local_server(port, {"lib": lib, "refs": {}}, zot, poke)
+    cayw, calls = _fake_cayw("[@pascual2020; @anderson1991, p. 4]")
+    r, log = _run_script(tmp_path, cayw, f"http://127.0.0.1:{port}")
+    assert r.returncode == 0, r.stderr
+    assert calls[1]["format"] == ["pandoc"] and calls[1]["brackets"] == ["1"]
+    steps = log.split("\n---\n")
+    clip = next(s for s in steps if s.startswith("set the clipboard to «data HTML"))
+    html = bytes.fromhex(clip.removeprefix("set the clipboard to «data HTML").removesuffix("»")).decode()
+    assert html.startswith('<meta charset="utf-8">(<a href="https://doi.org/10.1000/xyz#zotero-AAAA1111">')
+    assert html.endswith('Anderson, 1991</a>, p. 4)')
+    assert any('tell application id "notion.id" to activate' in s for s in steps)   # back to Notion
+    assert any('keystroke "v" using command down' in s for s in steps)            # pasted
+    assert poke.wait(3)                                                           # References nudged
+
+
+def test_hotkey_script_without_service(tmp_path):
+    cayw, _ = _fake_cayw("[@pascual2020]")
+    r, log = _run_script(tmp_path, cayw, f"http://127.0.0.1:{_free_port()}")      # nothing listening
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "pbcopy.txt").read_text() == "[@pascual2020]"             # zotion formats it later
+    assert 'keystroke "v"' in log
+
+
+def test_hotkey_script_zotero_closed(tmp_path):
+    r, log = _run_script(tmp_path, f"http://127.0.0.1:{_free_port()}/better-bibtex/cayw",
+                         f"http://127.0.0.1:{_free_port()}")
+    assert r.returncode == 1 and "Open Zotero" in log and "keystroke" not in log
+
+
+def test_install_cite_script(tmp_path, monkeypatch):
+    monkeypatch.setattr(z, "CITE_SCRIPT", tmp_path / "bin" / "zotion-cite")
+    p = z.install_cite_script()
+    assert p.exists() and p.stat().st_mode & 0o111 and p.read_text().startswith("#!/bin/bash")
