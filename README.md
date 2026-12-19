@@ -257,6 +257,10 @@ The tests run against simulated Zotero and Notion APIs, so they need no keys or 
 Notion database. zotion adds in-text citations and a bibliography inside your pages,
 and can also sync to a database.
 
+## Changes
+
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
