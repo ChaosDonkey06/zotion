@@ -1,0 +1,26 @@
+# Copy to zotion.toml (next to zotion.py) or ~/.config/zotion/config.toml
+# Environment variables override these: ZOTERO_API_KEY, ZOTERO_LIBRARY_ID,
+# ZOTERO_LIBRARY_TYPE, NOTION_TOKEN, NOTION_DATABASE_ID, CITATION_STYLE
+
+# https://www.zotero.org/settings/keys  -> "Create new private key" (read-only is enough)
+zotero_api_key      = "xxxxxxxxxxxxxxxxxxxxxxxx"
+# The numeric "userID" shown on that same page (or a group's id)
+zotero_library_id   = "1234567"
+zotero_library_type = "user"          # or "group"
+
+# https://www.notion.so/my-integrations -> new internal integration -> secret
+notion_token        = "ntn_xxxxxxxxxxxxxxxxxxxx"
+# Filled in after `python zotion.py setup` (optional for `cite`)
+notion_database_id  = ""
+
+# Any CSL style id from https://www.zotero.org/styles (author-date styles work best)
+style               = "apa"
+locale              = "en-US"
+references_heading  = "References"
+
+# Live mode (`watch` / `install-service`): which pages to watch.
+# Leave empty to watch every page you've connected the integration to,
+# or list page URLs to watch only those.
+watch_pages = [
+  # "https://www.notion.so/My-manuscript-0123456789abcdef0123456789abcdef",
+]

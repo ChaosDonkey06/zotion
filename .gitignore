@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# zotion: your keys live here, never commit it
+zotion.toml
+*.log
+.DS_Store

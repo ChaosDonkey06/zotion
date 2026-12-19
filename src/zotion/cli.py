@@ -1,0 +1,915 @@
+"""
+zotion — cite your Zotero library inside Notion.
+
+Commands
+  setup  --parent <notion page>     create a "References" database in Notion
+  sync   [--collection <name|key>]  push Zotero items into that database (upsert)
+  find   <query>                    search Zotero, print citekeys you can type
+  cite   <notion page>              turn [@citekey] placeholders into formatted
+                                    citations and rebuild the References section
+
+Citation syntax inside a Notion page (pandoc-style):
+  [@smith2020]                 -> (Smith, 2020)
+  [@smith2020; @doe2021]       -> (Smith, 2020; Doe, 2021)
+  [@smith2020, p. 12]          -> (Smith, 2020, p. 12)
+  [see @smith2020]             -> (see Smith, 2020)
+  [-@smith2020]                -> (2020)           author suppressed
+  @smith2020                   -> Smith (2020)     narrative (bare, must resolve)
+
+A citekey is the Better BibTeX key, Zotero 7's Citation Key field, a
+"Citation Key:" line in Extra, or the 8-character Zotero item key.
+
+Only needs `requests`. Python 3.11+.
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import sys
+import time
+import tomllib
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from pathlib import Path
+
+import requests
+
+NOTION_VERSION = "2022-06-28"
+SKIP_TYPES = {"note", "attachment", "annotation"}
+RICH_TEXT_BLOCKS = {
+    "paragraph", "bulleted_list_item", "numbered_list_item", "heading_1",
+    "heading_2", "heading_3", "quote", "callout", "to_do", "toggle",
+}
+HEADINGS = {"heading_1": 1, "heading_2": 2, "heading_3": 3}
+KEY_MARK = re.compile(r"#zotero-([A-Z0-9]{8})\b")
+ITEM_KEY = re.compile(r"^[A-Z0-9]{8}$")
+
+
+# --------------------------------------------------------------------------- config
+
+@dataclass
+class Config:
+    zotero_api_key: str
+    zotero_library_id: str
+    zotero_library_type: str = "user"          # "user" or "group"
+    notion_token: str = ""
+    notion_database_id: str = ""
+    style: str = "apa"
+    locale: str = "en-US"
+    references_heading: str = "References"
+    watch_pages: list = field(default_factory=list)   # empty = every page shared with the integration
+    cache_dir: Path = field(default_factory=lambda: Path.home() / ".cache" / "zotion")
+    source_path: Path | None = None
+
+    @classmethod
+    def load(cls, path: str | None) -> "Config":
+        data: dict = {}
+        candidates = [path] if path else ["zotion.toml", str(Path.home() / ".config/zotion/config.toml")]
+        for p in candidates:
+            if p and Path(p).expanduser().exists():
+                data = tomllib.loads(Path(p).expanduser().read_text())
+                data["source_path"] = Path(p).expanduser().resolve()
+                break
+        env = {
+            "zotero_api_key": "ZOTERO_API_KEY",
+            "zotero_library_id": "ZOTERO_LIBRARY_ID",
+            "zotero_library_type": "ZOTERO_LIBRARY_TYPE",
+            "notion_token": "NOTION_TOKEN",
+            "notion_database_id": "NOTION_DATABASE_ID",
+            "style": "CITATION_STYLE",
+        }
+        for k, var in env.items():
+            if os.environ.get(var):
+                data[k] = os.environ[var]
+        missing = [k for k in ("zotero_api_key", "zotero_library_id") if not data.get(k)]
+        if missing:
+            sys.exit(f"Missing config: {', '.join(missing)} (see zotion.example.toml)")
+        if "cache_dir" in data:
+            data["cache_dir"] = Path(data["cache_dir"]).expanduser()
+        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+
+
+# --------------------------------------------------------------------------- HTTP
+
+def _request(session: requests.Session, method: str, url: str, **kw) -> requests.Response:
+    for attempt in range(6):
+        r = session.request(method, url, timeout=60, **kw)
+        if r.status_code in (429, 500, 502, 503, 504):
+            wait = float(r.headers.get("Retry-After") or r.headers.get("Backoff") or 2 ** attempt)
+            time.sleep(min(wait, 30))
+            continue
+        if r.status_code >= 400:
+            raise SystemExit(f"{method} {url} -> {r.status_code}: {r.text[:500]}")
+        return r
+    raise SystemExit(f"{method} {url}: gave up after retries")
+
+
+class Zotero:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        kind = "groups" if cfg.zotero_library_type.startswith("group") else "users"
+        self.base = f"https://api.zotero.org/{kind}/{cfg.zotero_library_id}"
+        self.web = f"https://www.zotero.org/{kind}/{cfg.zotero_library_id}/items"
+        self.s = requests.Session()
+        self.s.headers.update({"Zotero-API-Key": cfg.zotero_api_key, "Zotero-API-Version": "3"})
+
+    def _params(self, **extra) -> dict:
+        p = {"format": "json", "include": "data,citation,bib",
+             "style": self.cfg.style, "locale": self.cfg.locale, "limit": 100}
+        p.update(extra)
+        return p
+
+    def _paged(self, path: str, **params) -> tuple[list[dict], int]:
+        out, start, version = [], 0, 0
+        while True:
+            r = _request(self.s, "GET", self.base + path, params=self._params(start=start, **params))
+            version = int(r.headers.get("Last-Modified-Version", version))
+            batch = r.json()
+            out += batch
+            total = int(r.headers.get("Total-Results", len(out)))
+            start += len(batch)
+            if not batch or start >= total:
+                return out, version
+
+    def collection_key(self, name_or_key: str) -> str:
+        if ITEM_KEY.match(name_or_key):
+            return name_or_key
+        cols, start = [], 0
+        while True:
+            r = _request(self.s, "GET", self.base + "/collections", params={"limit": 100, "start": start})
+            batch = r.json()
+            cols += batch
+            start += len(batch)
+            if not batch or start >= int(r.headers.get("Total-Results", 0)):
+                break
+        for c in cols:
+            if c["data"]["name"].lower() == name_or_key.lower():
+                return c["key"]
+        sys.exit(f"No Zotero collection named {name_or_key!r}")
+
+    def items(self, collection: str | None = None) -> list[dict]:
+        path = f"/collections/{collection}/items/top" if collection else "/items/top"
+        items, _ = self._paged(path)
+        return [i for i in items if i["data"]["itemType"] not in SKIP_TYPES]
+
+    def search(self, q: str) -> list[dict]:
+        items, _ = self._paged("/items/top", q=q, qmode="titleCreatorYear", limit=25)
+        return [i for i in items if i["data"]["itemType"] not in SKIP_TYPES][:25]
+
+    def library_index(self) -> "Library":
+        """Whole library, cached on disk and refreshed incrementally with ?since=."""
+        cache = self.cfg.cache_dir / f"{self.cfg.zotero_library_type}-{self.cfg.zotero_library_id}-{self.cfg.style}.json"
+        state = {"version": 0, "items": {}}
+        if cache.exists():
+            state = json.loads(cache.read_text())
+        changed, version = self._paged("/items/top", since=state["version"])
+        for it in changed:
+            state["items"][it["key"]] = {k: it.get(k) for k in ("key", "version", "data", "citation", "bib")}
+        state["version"] = max(version, state["version"])
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(state))
+        return Library([v for v in state["items"].values() if v["data"]["itemType"] not in SKIP_TYPES])
+
+
+# --------------------------------------------------------------------------- items
+
+def citekey(item: dict) -> str | None:
+    d = item["data"]
+    if d.get("citationKey"):
+        return d["citationKey"]
+    m = re.search(r"^\s*Citation Key:\s*(\S+)", d.get("extra", ""), re.M)
+    return m.group(1) if m else None
+
+
+class Library:
+    def __init__(self, items: list[dict]):
+        self.by_key = {i["key"]: i for i in items}
+        self.by_cite = {}
+        for i in items:
+            ck = citekey(i)
+            if ck:
+                self.by_cite[ck] = i
+                self.by_cite.setdefault(ck.lower(), i)
+
+    def resolve(self, key: str) -> dict | None:
+        return self.by_key.get(key) or self.by_cite.get(key) or self.by_cite.get(key.lower())
+
+
+def strip_html(s: str | None) -> str:
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", s or ""))).strip()
+
+
+def authors(item: dict) -> str:
+    cs = item["data"].get("creators", [])
+    main = [c for c in cs if c.get("creatorType") == "author"] or cs
+    names = []
+    for c in main:
+        if c.get("name"):
+            names.append(c["name"])
+        else:
+            initials = " ".join(p[0] + "." for p in c.get("firstName", "").replace("-", " ").split() if p)
+            names.append(f"{c.get('lastName', '')}, {initials}".strip(", "))
+    return "; ".join(names)
+
+
+def year(item: dict) -> int | None:
+    m = re.search(r"\b(1[5-9]\d\d|20\d\d|21\d\d)\b", item["data"].get("date", ""))
+    return int(m.group(1)) if m else None
+
+
+# --------------------------------------------------------------------------- HTML -> Notion rich text
+
+class _Rich(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.italic = self.bold = 0
+        self.href: list[str | None] = []
+        self.segs: list[list] = []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag in ("i", "em"):
+            self.italic += 1
+        elif tag in ("b", "strong"):
+            self.bold += 1
+        elif tag == "a":
+            self.href.append(a.get("href"))
+        elif tag == "span" and "italic" in (a.get("style") or ""):
+            self.italic += 1
+            self.href.append("__ital_span__")
+
+    def handle_endtag(self, tag):
+        if tag in ("i", "em"):
+            self.italic = max(0, self.italic - 1)
+        elif tag in ("b", "strong"):
+            self.bold = max(0, self.bold - 1)
+        elif tag == "a" and self.href:
+            self.href.pop()
+        elif tag == "span" and self.href and self.href[-1] == "__ital_span__":
+            self.href.pop()
+            self.italic = max(0, self.italic - 1)
+
+    def handle_data(self, data):
+        if not data:
+            return
+        link = next((h for h in reversed(self.href) if h and h != "__ital_span__"), None)
+        style = (bool(self.italic), bool(self.bold), link)
+        if self.segs and tuple(self.segs[-1][1:]) == style:
+            self.segs[-1][0] += data
+        else:
+            self.segs.append([data, *style])
+
+
+def html_to_rich_text(fragment: str) -> list[dict]:
+    p = _Rich()
+    p.feed(fragment or "")
+    out = []
+    for i, (text, it, bd, link) in enumerate(p.segs):
+        text = re.sub(r"\s+", " ", text)
+        if i == 0:
+            text = text.lstrip()
+        if i == len(p.segs) - 1:
+            text = text.rstrip()
+        if text:
+            out += rt(text, italic=it, bold=bd, link=link)
+    return out
+
+
+def rt(text: str, italic=False, bold=False, link: str | None = None) -> list[dict]:
+    """Notion text objects, split at the 2000-character limit."""
+    out = []
+    for i in range(0, max(len(text), 1), 2000):
+        obj = {"type": "text", "text": {"content": text[i:i + 2000]}}
+        if link and link.startswith(("http://", "https://")):
+            obj["text"]["link"] = {"url": link}
+        if italic or bold:
+            obj["annotations"] = {"italic": italic, "bold": bold}
+        out.append(obj)
+    return out
+
+
+def plain(rich: list[dict]) -> str:
+    return "".join(r.get("plain_text") or r.get("text", {}).get("content", "") for r in rich)
+
+
+# --------------------------------------------------------------------------- citation formatting
+
+CITE_KEY = r"[A-Za-z0-9_][A-Za-z0-9_:.\-/]*[A-Za-z0-9_]|[A-Za-z0-9_]"
+BRACKET = re.compile(r"\[([^\[\]]*-?@(?:" + CITE_KEY + r")[^\[\]]*)\]")
+BARE = re.compile(r"(?<![\w@\[\-])@(" + CITE_KEY + r")")
+PART = re.compile(r"^\s*(?P<prefix>.*?)\s*(?P<sup>-)?@(?P<key>" + CITE_KEY + r")\s*(?:,\s*(?P<loc>.*?))?\s*$")
+
+
+def _split_citation(citation_html: str) -> tuple[str, str]:
+    """'(Smith & Doe, 2020)' -> ('Smith & Doe', '2020')."""
+    inner = strip_html(citation_html)
+    if inner.startswith("(") and inner.endswith(")"):
+        inner = inner[1:-1]
+    if ", " in inner:
+        a, y = inner.rsplit(", ", 1)
+        return a, y
+    return inner, ""
+
+
+def format_parenthetical(parts: list[tuple[str, bool, dict, str | None]]) -> str:
+    """parts: (prefix, suppress_author, item, locator)."""
+    pieces = []
+    for prefix, sup, item, loc in parts:
+        a, y = _split_citation(item.get("citation") or "")
+        body = y if sup else (f"{a}, {y}" if y else a)
+        if prefix:
+            body = f"{prefix} {body}"
+        if loc:
+            body = f"{body}, {loc}"
+        pieces.append(body)
+    return "(" + "; ".join(pieces) + ")"
+
+
+def format_narrative(item: dict) -> str:
+    a, y = _split_citation(item.get("citation") or "")
+    return f"{a.replace(' & ', ' and ')} ({y})" if y else a
+
+
+def parse_bracket(content: str, lib: Library) -> tuple[list, list[str]] | None:
+    parts, missing = [], []
+    for chunk in content.split(";"):
+        m = PART.match(chunk)
+        if not m:
+            return None                 # not a citation, e.g. "[email me @ x]"
+        item = lib.resolve(m["key"])
+        if not item:
+            missing.append(m["key"])
+            continue
+        parts.append((m["prefix"], bool(m["sup"]), item, m["loc"] or None))
+    return parts, missing
+
+
+def cite_link(item: dict, notion_pages: dict[str, str], zot: Zotero) -> str:
+    """Where a citation points. The #zotero-KEY fragment lets re-runs find it."""
+    key = item["key"]
+    if key in notion_pages:
+        base = "https://www.notion.so/" + notion_pages[key].replace("-", "")
+    elif item["data"].get("DOI"):
+        base = "https://doi.org/" + item["data"]["DOI"]
+    elif item["data"].get("url", "").startswith("http"):
+        base = item["data"]["url"].split("#")[0]
+    else:
+        base = f"{zot.web}/{key}"
+    return f"{base}#zotero-{key}"
+
+
+def rewrite_rich_text(rich: list[dict], lib: Library, link_for) -> tuple[list[dict], list[str], list[str], bool]:
+    """Replace citation placeholders inside text segments.
+    Returns (new_rich_text, cited_keys_in_order, unresolved_keys, changed)."""
+    new, cited, unresolved, changed = [], [], [], False
+    for seg in rich:
+        href = (seg.get("text") or {}).get("link") or {}
+        m = KEY_MARK.search(href.get("url", "") if isinstance(href, dict) else "")
+        if seg.get("type") == "text" and m:
+            cited.append(m.group(1))          # an existing, already formatted citation
+        if seg.get("type") != "text":
+            new.append(_clean(seg))
+            continue
+        text = seg["text"]["content"]
+        out, pos, touched = [], 0, False
+        events = []
+        for bm in BRACKET.finditer(text):
+            parsed = parse_bracket(bm.group(1), lib)
+            if parsed is None:
+                continue
+            parts, missing = parsed
+            unresolved += missing
+            if parts and not missing:
+                events.append((bm.start(), bm.end(), format_parenthetical(parts), [p[2] for p in parts]))
+        taken = [(s, e) for s, e, *_ in events]
+        for nm in BARE.finditer(text):
+            if any(s <= nm.start() < e for s, e in taken):
+                continue
+            key = nm.group(1).rstrip(".:")
+            item = lib.resolve(key)
+            if item:                          # unresolved bare @words are left alone (emails, handles)
+                end = nm.start() + 1 + len(key)
+                events.append((nm.start(), end, format_narrative(item), [item]))
+        for start, end, label, items in sorted(events, key=lambda e: e[0]):
+            touched = True
+            if start > pos:
+                out.append(_with_text(seg, text[pos:start]))
+            # one link per item would split "(A, 2020; B, 2021)"; link the whole
+            # label to the first item and keep the rest in extra zero-width marks.
+            out.append(_with_text(seg, label, link_for(items[0])))
+            for extra in items[1:]:
+                out.append(_with_text(seg, "\u200b", link_for(extra)))
+            cited += [i["key"] for i in items]
+            pos = end
+        if touched:
+            changed = True
+            if pos < len(text):
+                out.append(_with_text(seg, text[pos:]))
+            new += out
+        else:
+            new.append(_clean(seg))
+    return new, cited, unresolved, changed
+
+
+def _clean(seg: dict) -> dict:
+    """Strip read-only fields so a segment can be sent back to Notion."""
+    t = seg["type"]
+    out = {"type": t, t: seg[t]}
+    if seg.get("annotations"):
+        out["annotations"] = seg["annotations"]
+    return out
+
+
+def _with_text(seg: dict, content: str, link: str | None = None) -> dict:
+    s = _clean(seg)
+    s["text"] = {"content": content}
+    old = (seg.get("text") or {}).get("link")
+    if link:
+        s["text"]["link"] = {"url": link}
+    elif old:
+        s["text"]["link"] = old
+    return s
+
+
+# --------------------------------------------------------------------------- Notion
+
+def notion_id(ref: str) -> str:
+    m = re.search(r"([0-9a-f]{32})(?:[?#].*)?$", ref.replace("-", ""))
+    if not m:
+        sys.exit(f"Can't read a Notion id from {ref!r}")
+    h = m.group(1)
+    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
+
+
+class Notion:
+    def __init__(self, cfg: Config):
+        if not cfg.notion_token:
+            sys.exit("Missing notion_token")
+        self.s = requests.Session()
+        self.s.headers.update({"Authorization": f"Bearer {cfg.notion_token}",
+                               "Notion-Version": NOTION_VERSION,
+                               "Content-Type": "application/json"})
+
+    def call(self, method: str, path: str, body: dict | None = None, **params) -> dict:
+        r = _request(self.s, method, "https://api.notion.com/v1" + path,
+                     json=body if body is not None else None, params=params or None)
+        time.sleep(0.34)                      # stay under ~3 requests / second
+        return r.json()
+
+    def children(self, block_id: str) -> list[dict]:
+        out, cursor = [], None
+        while True:
+            params = {"page_size": 100, **({"start_cursor": cursor} if cursor else {})}
+            r = self.call("GET", f"/blocks/{block_id}/children", **params)
+            out += r["results"]
+            if not r.get("has_more"):
+                return out
+            cursor = r["next_cursor"]
+
+    def query_all(self, db: str) -> list[dict]:
+        out, cursor = [], None
+        while True:
+            body = {"page_size": 100, **({"start_cursor": cursor} if cursor else {})}
+            r = self.call("POST", f"/databases/{db}/query", body)
+            out += r["results"]
+            if not r.get("has_more"):
+                return out
+            cursor = r["next_cursor"]
+
+    def reference_pages(self, db: str | None) -> dict[str, str]:
+        if not db:
+            return {}
+        pages = {}
+        for p in self.query_all(notion_id(db)):
+            prop = p["properties"].get("Zotero Key", {}).get("rich_text", [])
+            if prop:
+                pages[plain(prop)] = p["id"]
+        return pages
+
+
+SCHEMA = {
+    "Title": {"title": {}},
+    "Authors": {"rich_text": {}},
+    "Year": {"number": {}},
+    "Item Type": {"select": {}},
+    "Publication": {"rich_text": {}},
+    "Citation": {"rich_text": {}},
+    "Bibliography": {"rich_text": {}},
+    "Citation Key": {"rich_text": {}},
+    "Zotero Key": {"rich_text": {}},
+    "Zotero Version": {"number": {}},
+    "DOI": {"url": {}},
+    "URL": {"url": {}},
+    "Zotero": {"url": {}},
+    "Tags": {"multi_select": {}},
+}
+
+
+def page_properties(item: dict, zot: Zotero) -> dict:
+    d = item["data"]
+    pub = d.get("publicationTitle") or d.get("bookTitle") or d.get("proceedingsTitle") \
+        or d.get("websiteTitle") or d.get("publisher") or ""
+    props = {
+        "Title": {"title": rt(d.get("title") or "(untitled)")[:1]},
+        "Authors": {"rich_text": rt(authors(item))[:1]},
+        "Year": {"number": year(item)},
+        "Item Type": {"select": {"name": d["itemType"]}},
+        "Publication": {"rich_text": rt(pub)[:1]},
+        "Citation": {"rich_text": rt(strip_html(item.get("citation")))[:1]},
+        "Bibliography": {"rich_text": html_to_rich_text(item.get("bib") or "")[:100]},
+        "Citation Key": {"rich_text": rt(citekey(item) or item["key"])[:1]},
+        "Zotero Key": {"rich_text": rt(item["key"])},
+        "Zotero Version": {"number": item.get("version")},
+        "DOI": {"url": f"https://doi.org/{d['DOI']}" if d.get("DOI") else None},
+        "URL": {"url": d.get("url") or None},
+        "Zotero": {"url": f"{zot.web}/{item['key']}"},
+        "Tags": {"multi_select": [{"name": t["tag"][:100].replace(",", " ")} for t in d.get("tags", [])][:100]},
+    }
+    return props
+
+
+# --------------------------------------------------------------------------- commands
+
+def cmd_setup(cfg: Config, args):
+    notion = Notion(cfg)
+    body = {
+        "parent": {"type": "page_id", "page_id": notion_id(args.parent)},
+        "title": rt(args.title),
+        "properties": SCHEMA,
+    }
+    db = notion.call("POST", "/databases", body)
+    print(f"Created database {db['id']}\n  {db.get('url', '')}")
+    print(f'\nAdd to zotion.toml:\nnotion_database_id = "{db["id"]}"')
+
+
+def cmd_sync(cfg: Config, args):
+    if not cfg.notion_database_id:
+        sys.exit("Set notion_database_id first (run `zotion setup`).")
+    zot, notion = Zotero(cfg), Notion(cfg)
+    db = notion_id(cfg.notion_database_id)
+    col = zot.collection_key(args.collection) if args.collection else None
+    items = zot.items(col)
+    existing = {}
+    for p in notion.query_all(db):
+        key = plain(p["properties"].get("Zotero Key", {}).get("rich_text", []))
+        if key:
+            ver = p["properties"].get("Zotero Version", {}).get("number")
+            existing[key] = (p["id"], ver)
+    created = updated = skipped = 0
+    for it in items:
+        props = page_properties(it, zot)
+        if it["key"] in existing:
+            pid, ver = existing[it["key"]]
+            if ver == it.get("version") and not args.force:
+                skipped += 1
+                continue
+            notion.call("PATCH", f"/pages/{pid}", {"properties": props})
+            updated += 1
+        else:
+            body = {"parent": {"database_id": db}, "properties": props}
+            abstract = it["data"].get("abstractNote")
+            if abstract:
+                body["children"] = [
+                    {"object": "block", "type": "heading_3", "heading_3": {"rich_text": rt("Abstract")}},
+                    {"object": "block", "type": "paragraph", "paragraph": {"rich_text": rt(abstract)[:100]}},
+                ]
+            notion.call("POST", "/pages", body)
+            created += 1
+        print(f"  {it['key']}  {(it['data'].get('title') or '')[:70]}")
+    print(f"Done: {created} created, {updated} updated, {skipped} unchanged.")
+
+
+def cmd_find(cfg: Config, args):
+    zot = Zotero(cfg)
+    for it in zot.search(" ".join(args.query)):
+        print(f"@{citekey(it) or it['key']:<28} {strip_html(it.get('citation')):<30} {(it['data'].get('title') or '')[:70]}")
+
+
+def _walk(notion: Notion, block_id: str, children: list[dict] | None = None):
+    for b in children if children is not None else notion.children(block_id):
+        yield b
+        if b.get("has_children") and b["type"] not in ("child_page", "child_database", "synced_block"):
+            yield from _walk(notion, b["id"])
+
+
+@dataclass
+class PageResult:
+    edits: int = 0
+    pending: int = 0                 # blocks with citations left alone because they were just edited
+    references: int = 0
+    unresolved: set = field(default_factory=set)
+    bibliography_changed: bool = False
+
+
+def _parse_time(s: str) -> float:
+    from datetime import datetime
+    return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+
+
+def process_page(cfg: Config, notion: "Notion", zot: "Zotero", lib: Library, ref_pages: dict,
+                 page: str, dry_run=False, bibliography=True, settle: float | None = None,
+                 now: float | None = None) -> PageResult:
+    """Format citations on one page and refresh its References section.
+    settle: leave blocks alone if edited less than this many seconds ago
+    (Notion timestamps are rounded down to the minute, so 60 s is added)."""
+    link_for = lambda item: cite_link(item, ref_pages, zot)
+    res = PageResult()
+    cited: list[str] = []
+    heading = cfg.references_heading.strip().lower()
+    top = notion.children(page)
+    skip = {b["id"] for b in references_section(top, heading)[1]}
+    now = now if now is not None else time.time()
+    for b in _walk(notion, page, top):
+        t = b["type"]
+        if t not in RICH_TEXT_BLOCKS or b["id"] in skip:
+            continue
+        rich = b[t].get("rich_text", [])
+        if t in HEADINGS and plain(rich).strip().lower() == heading:
+            continue
+        new, keys, missing, changed = rewrite_rich_text(rich, lib, link_for)
+        cited += keys
+        res.unresolved |= set(missing)
+        if not changed:
+            continue
+        if settle is not None and b.get("last_edited_time") and \
+                now - _parse_time(b["last_edited_time"]) < settle + 60:
+            res.pending += 1                  # you may still be typing here
+            continue
+        if dry_run:
+            print(f"  would edit: {plain(rich)[:80]!r} -> {plain(new)[:80]!r}")
+        else:
+            notion.call("PATCH", f"/blocks/{b['id']}", {t: {"rich_text": new}})
+        res.edits += 1
+
+    order = list(dict.fromkeys(k for k in cited if k in lib.by_key))
+    res.references = len(order)
+    if bibliography and not dry_run:
+        res.bibliography_changed = write_bibliography(
+            notion, page, [lib.by_key[k] for k in order], cfg, link_for, quiet=settle is not None)
+    return res
+
+
+def cmd_cite(cfg: Config, args):
+    zot, notion = Zotero(cfg), Notion(cfg)
+    print("Loading Zotero library…")
+    lib = zot.library_index()
+    ref_pages = notion.reference_pages(cfg.notion_database_id)
+    r = process_page(cfg, notion, zot, lib, ref_pages, notion_id(args.page),
+                     dry_run=args.dry_run, bibliography=not args.no_bibliography)
+    print(f"{r.edits} block(s) {'to edit' if args.dry_run else 'edited'}, {r.references} distinct reference(s).")
+    if r.unresolved:
+        print("Not found in Zotero (left as typed): " + ", ".join(sorted(r.unresolved)))
+
+
+# --------------------------------------------------------------------------- live watcher
+
+def notify(title: str, message: str):
+    """macOS notification; silently does nothing elsewhere."""
+    if sys.platform != "darwin":
+        return
+    import subprocess
+    esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')
+    subprocess.run(["osascript", "-e", f'display notification "{esc(message)}" with title "{esc(title)}"'],
+                   capture_output=True)
+
+
+def log(msg: str):
+    print(time.strftime("%Y-%m-%d %H:%M:%S ") + msg, flush=True)
+
+
+def changed_pages(notion: "Notion", cfg: Config, since: float) -> list[tuple[str, float, str]]:
+    """(page id, last edited, title) for pages edited after `since`."""
+    out = []
+    if cfg.watch_pages:
+        for ref in cfg.watch_pages:
+            p = notion.call("GET", f"/pages/{notion_id(ref)}")
+            out.append(p)
+    else:
+        cursor = None
+        while True:
+            body = {"filter": {"property": "object", "value": "page"},
+                    "sort": {"direction": "descending", "timestamp": "last_edited_time"},
+                    "page_size": 50, **({"start_cursor": cursor} if cursor else {})}
+            r = notion.call("POST", "/search", body)
+            fresh = [p for p in r["results"] if _parse_time(p["last_edited_time"]) >= since]
+            out += fresh
+            if len(fresh) < len(r["results"]) or not r.get("has_more"):
+                break
+            cursor = r["next_cursor"]
+    refs_db = notion_id(cfg.notion_database_id).replace("-", "") if cfg.notion_database_id else None
+    result = []
+    for p in out:
+        if p.get("archived") or p.get("in_trash"):
+            continue
+        parent = p.get("parent", {})
+        if refs_db and (parent.get("database_id") or "").replace("-", "") == refs_db:
+            continue                          # the synced reference pages themselves
+        title = next((plain(v["title"]) for v in p.get("properties", {}).values() if v.get("type") == "title"), "")
+        result.append((p["id"], _parse_time(p["last_edited_time"]), title or "(untitled)"))
+    return [r for r in result if r[1] >= since]
+
+
+def cmd_watch(cfg: Config, args):
+    zot, notion = Zotero(cfg), Notion(cfg)
+    interval, settle = args.interval, args.settle
+    log(f"Watching {'pages: ' + ', '.join(cfg.watch_pages) if cfg.watch_pages else 'all pages shared with the integration'} "
+        f"every {interval:g}s (style: {cfg.style})")
+    seen: dict[str, float] = {}               # page id -> last_edited_time we processed
+    dirty: set[str] = set()                   # pages with citations still waiting to settle
+    told: set[tuple[str, str]] = set()        # (page, key) unresolved warnings already shown
+    since = time.time() - args.lookback * 60
+    lib, ref_pages, last_lib = None, {}, 0.0
+    while True:
+        try:
+            if lib is None or time.time() - last_lib > max(interval, 30):
+                lib = zot.library_index()
+                ref_pages = notion.reference_pages(cfg.notion_database_id)
+                last_lib = time.time()
+            check_from = since - 120          # small overlap: Notion timestamps are per-minute
+            since = time.time()
+            todo = {}
+            for pid, edited, title in changed_pages(notion, cfg, check_from):
+                if seen.get(pid) != edited or pid in dirty:
+                    todo[pid] = (edited, title)
+            for pid in dirty - set(todo):
+                todo[pid] = (seen.get(pid, 0), "")
+            for pid, (edited, title) in todo.items():
+                try:
+                    r = process_page(cfg, notion, zot, lib, ref_pages, pid, settle=settle)
+                except SystemExit as e:       # e.g. page deleted or integration removed
+                    log(f"skip {title or pid}: {e}")
+                    dirty.discard(pid)
+                    continue
+                seen[pid] = edited
+                (dirty.add if r.pending else dirty.discard)(pid)
+                if r.edits or r.bibliography_changed:
+                    log(f"{title or pid}: {r.edits} citation block(s) formatted, "
+                        f"{r.references} reference(s){', bibliography updated' if r.bibliography_changed else ''}")
+                for key in r.unresolved:
+                    if (pid, key) not in told:
+                        told.add((pid, key))
+                        log(f"{title or pid}: @{key} not found in Zotero")
+                        notify("zotion", f"@{key} isn't in your Zotero library ({title or 'Notion page'})")
+        except (requests.RequestException, SystemExit) as e:
+            log(f"error (will retry): {e}")
+        except KeyboardInterrupt:
+            log("stopped")
+            return
+        try:
+            time.sleep(interval)
+        except KeyboardInterrupt:
+            log("stopped")
+            return
+
+
+LABEL = "com.zotion.watch"
+
+
+def cmd_install_service(cfg: Config, args):
+    if sys.platform != "darwin":
+        sys.exit("install-service is for macOS. On Linux, run `zotion watch` from a systemd user unit.")
+    import plistlib
+    import subprocess
+    if not cfg.source_path:
+        sys.exit("Put your settings in zotion.toml first, so the service can find them.")
+    plist = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
+    logf = Path.home() / "Library/Logs/zotion.log"
+    prog = [sys.executable, "-m", "zotion", "--config", str(cfg.source_path),
+            "watch", "--interval", str(args.interval)]
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    plist.write_bytes(plistlib.dumps({
+        "Label": LABEL, "ProgramArguments": prog, "RunAtLoad": True, "KeepAlive": True,
+        "WorkingDirectory": str(cfg.source_path.parent),
+        "StandardOutPath": str(logf), "StandardErrorPath": str(logf),
+        "EnvironmentVariables": {"PYTHONUNBUFFERED": "1"},
+        "ThrottleInterval": 30,
+    }))
+    domain = f"gui/{os.getuid()}"
+    subprocess.run(["launchctl", "bootout", domain, str(plist)], capture_output=True)
+    r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"launchctl failed: {r.stderr.strip()}")
+    print(f"Installed and started. It runs in the background and at every login.\n"
+          f"  log:       tail -f {logf}\n  stop:      zotion uninstall-service")
+
+
+def cmd_uninstall_service(cfg: Config, args):
+    import subprocess
+    plist = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}", str(plist)], capture_output=True)
+    if plist.exists():
+        plist.unlink()
+    print("Stopped and removed the background service.")
+
+
+def bibliography_blocks(items: list[dict], link_for) -> list[dict]:
+    entries = sorted(items, key=lambda i: strip_html(i.get("bib")).lower())
+    blocks = []
+    for it in entries:
+        rich = html_to_rich_text(it.get("bib") or "") or rt(strip_html(it.get("citation")))
+        # invisible anchor so the entry links back to its source and can be found again
+        rich += rt("\u200b", link=link_for(it))
+        blocks.append({"object": "block", "type": "paragraph", "paragraph": {"rich_text": rich[:100]}})
+    return blocks
+
+
+def references_section(top: list[dict], heading: str) -> tuple[dict | None, list[dict]]:
+    """The References heading among top-level blocks, and the blocks under it:
+    everything up to the next heading of the same or higher level, or a divider."""
+    for i, b in enumerate(top):
+        if b["type"] in HEADINGS and plain(b[b["type"]]["rich_text"]).strip().lower() == heading:
+            level, body = HEADINGS[b["type"]], []
+            for nb in top[i + 1:]:
+                if (nb["type"] in HEADINGS and HEADINGS[nb["type"]] <= level) or nb["type"] == "divider":
+                    break
+                body.append(nb)
+            return b, body
+    return None, []
+
+
+def _signature(block: dict) -> tuple:
+    t = block["type"]
+    rich = block.get(t, {}).get("rich_text", [])
+    links = tuple(((s.get("text") or {}).get("link") or {}).get("url") for s in rich)
+    return t, plain(rich), links
+
+
+def write_bibliography(notion: Notion, page: str, items: list[dict], cfg: Config, link_for,
+                       quiet: bool = False) -> bool:
+    """Returns True if the page was changed."""
+    say = (lambda *_: None) if quiet else print
+    h, old = references_section(notion.children(page), cfg.references_heading.strip().lower())
+    blocks = bibliography_blocks(items, link_for)
+    if h is None:
+        if not blocks:
+            return False
+        notion.call("PATCH", f"/blocks/{page}/children", {"children": [
+            {"object": "block", "type": "heading_2", "heading_2": {"rich_text": rt(cfg.references_heading)}},
+            *blocks]})
+        say(f"Added a {cfg.references_heading} section with {len(blocks)} entr{'y' if len(blocks)==1 else 'ies'}.")
+        return True
+    if [_signature(b) for b in old] == [_signature(b) for b in blocks]:
+        say(f"{cfg.references_heading} already up to date.")
+        return False                          # untouched, so the watcher doesn't wake itself up
+    for b in old:
+        notion.call("DELETE", f"/blocks/{b['id']}")
+    for i in range(0, len(blocks), 100):
+        after = h["id"] if i == 0 else last
+        r = notion.call("PATCH", f"/blocks/{page}/children", {"children": blocks[i:i + 100], "after": after})
+        last = r["results"][-1]["id"]
+    say(f"Rebuilt {cfg.references_heading} with {len(blocks)} entr{'y' if len(blocks)==1 else 'ies'}.")
+    return True
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="zotion", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--config", help="path to zotion.toml")
+    ap.add_argument("--style", help="CSL style id, e.g. apa, nature, chicago-author-date")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("setup", help="create the References database in Notion")
+    s.add_argument("--parent", required=True, help="Notion page URL or id to hold the database")
+    s.add_argument("--title", default="References")
+    s.set_defaults(fn=cmd_setup)
+
+    s = sub.add_parser("sync", help="push Zotero items into the Notion database")
+    s.add_argument("--collection", help="Zotero collection name or key (default: whole library)")
+    s.add_argument("--force", action="store_true", help="rewrite pages even if unchanged")
+    s.set_defaults(fn=cmd_sync)
+
+    s = sub.add_parser("find", help="search Zotero and print citekeys")
+    s.add_argument("query", nargs="+")
+    s.set_defaults(fn=cmd_find)
+
+    s = sub.add_parser("cite", help="format [@key] citations on a Notion page")
+    s.add_argument("page", help="Notion page URL or id")
+    s.add_argument("--dry-run", action="store_true", help="show what would change, write nothing")
+    s.add_argument("--no-bibliography", action="store_true")
+    s.set_defaults(fn=cmd_cite)
+
+    s = sub.add_parser("watch", help="keep running and format citations as you write")
+    s.add_argument("--interval", type=float, default=20, help="seconds between checks (default 20)")
+    s.add_argument("--settle", type=float, default=10,
+                   help="leave a paragraph alone until it's been idle this long (default 10 s, plus Notion's 1-min rounding)")
+    s.add_argument("--lookback", type=float, default=60, help="on start, also check pages edited in the last N minutes")
+    s.set_defaults(fn=cmd_watch)
+
+    s = sub.add_parser("install-service", help="macOS: run `watch` in the background, starting at login")
+    s.add_argument("--interval", type=float, default=20)
+    s.set_defaults(fn=cmd_install_service)
+
+    s = sub.add_parser("uninstall-service", help="macOS: stop and remove the background service")
+    s.set_defaults(fn=cmd_uninstall_service)
+
+    args = ap.parse_args(argv)
+    cfg = Config.load(args.config)
+    if args.style:
+        cfg.style = args.style
+    args.fn(cfg, args)
+
+
+if __name__ == "__main__":
+    main()
