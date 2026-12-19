@@ -7,6 +7,15 @@ from pathlib import Path
 
 import zotion.cli as z
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_real_zotero(monkeypatch):
+    """Tests never talk to a Zotero app that happens to be running on this machine."""
+    monkeypatch.setattr(z, "better_bibtex_keys", lambda keys, url: {})
+
+
 ITEMS = [
     {"key": "AAAA1111", "version": 5, "data": {
         "itemType": "journalArticle", "title": "Climate drivers of dengue",
@@ -484,3 +493,59 @@ def test_find_uses_local_library(tmp_path, monkeypatch, capsys):
     assert "(Pascual, 2018)" in out and "dengue" not in out
     z.cmd_find(cfg, types.SimpleNamespace(query=["zebra"]))
     assert "No paper matches" in capsys.readouterr().out
+
+
+# ----------------------------------------------------------------- Better BibTeX keys
+
+def test_better_bibtex_keys_used_and_kept(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(z, "Zotero", FakeZotero)
+    cfg = z.Config(zotero_api_key="k", zotero_library_id="1", notion_token="t", cache_dir=tmp_path)
+    monkeypatch.setattr(z, "better_bibtex_keys",
+                        lambda keys, url: {"AAAA1111": "pascualClimateDriversDengue2020"})
+    z.cmd_find(cfg, types.SimpleNamespace(query=["dengue"]))
+    out = capsys.readouterr().out
+    assert "@pascualClimateDriversDengue2020" in out            # Better BibTeX key shown
+
+    lib = FakeZotero(cfg).library_index()
+    assert lib.resolve("pascualClimateDriversDengue2020")["key"] == "AAAA1111"
+    assert lib.resolve("pascual2020")["key"] == "AAAA1111"       # the pinned key still works too
+
+    monkeypatch.setattr(z, "better_bibtex_keys", lambda keys, url: {})   # Zotero closed now
+    lib = FakeZotero(cfg).library_index()
+    assert lib.resolve("pascualClimateDriversDengue2020")["key"] == "AAAA1111"   # remembered
+
+    fn = run(tmp_path, {PAGE: [para("b1", "See [@pascualClimateDriversDengue2020].")]})
+    assert texts(fn)[0] == "See (Pascual & Cascante Vega, 2020)."
+
+
+def test_better_bibtex_rpc_parsing(monkeypatch):
+    sent = []
+
+    class Resp:
+        def __init__(self, data):
+            self.data = data
+
+        def json(self):
+            return self.data
+
+    def fake_post(self, url, **kw):
+        sent.append(kw["json"])
+        keys = kw["json"]["params"][0]
+        return Resp({"jsonrpc": "2.0", "result": {("1:" + k if i % 2 else k): f"key{k}" for i, k in enumerate(keys)}})
+
+    monkeypatch.setattr(z.requests.Session, "post", fake_post)
+    monkeypatch.undo()                                          # use the real function here
+    monkeypatch.setattr(z.requests.Session, "post", fake_post)
+    keys = [f"K{i:07d}" for i in range(1203)]
+    got = z.better_bibtex_keys(keys, "http://127.0.0.1:23119/better-bibtex/json-rpc")
+    assert len(got) == 1203 and got["K0000001"] == "keyK0000001"
+    assert [len(b["params"][0]) for b in sent] == [500, 500, 203]
+    assert sent[0]["method"] == "item.citationkey"
+
+
+def test_better_bibtex_zotero_closed(monkeypatch):
+    monkeypatch.undo()
+    def refuse(self, url, **kw):
+        raise z.requests.ConnectionError("refused")
+    monkeypatch.setattr(z.requests.Session, "post", refuse)
+    assert z.better_bibtex_keys(["AAAA1111"], "http://127.0.0.1:23119/better-bibtex/json-rpc") == {}

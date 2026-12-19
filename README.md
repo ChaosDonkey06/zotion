@@ -126,9 +126,24 @@ Words are matched against authors, title, year, citekey, journal and tags,
 ignoring case and accents (`nino` finds "Niño"). A number must match the year
 exactly. A locator goes after a comma: `[?pascual cholera, p. 3]`.
 
-**Citekeys** can be any of: the Better BibTeX key, Zotero 7's *Citation Key*
+**Citekeys** can be any of: your **Better BibTeX** key, Zotero's own *Citation Key*
 field, a `Citation Key: …` line in *Extra*, or the 8-character Zotero item key.
 A key that doesn't match anything is left exactly as typed and reported.
+
+**Better BibTeX keys work automatically.** They live only inside the Zotero app
+(they never reach zotero.org unless pinned), so zotion asks the app for them
+whenever Zotero is open on your Mac, and remembers them for when it's closed.
+`zotion find` then shows those keys, and `[@key]` accepts them. With Better
+BibTeX's quick copy set up, select papers in Zotero, press **⌘⇧C**, and paste
+`[@key]` straight into Notion:
+
+1. Zotero → **Settings → Export → Quick Copy → Item Format**:
+   *Better BibTeX Citation Key Quick Copy*.
+2. Zotero → **Settings → Better BibTeX → Export → Quick-Copy**: format *Pandoc*,
+   and turn on *Surround Pandoc citations with brackets*.
+
+A key you've just added in Zotero is picked up within ~20 s in live mode. To
+switch this off, set `better_bibtex = false` in the config.
 
 ## How it behaves
 

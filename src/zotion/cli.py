@@ -63,6 +63,8 @@ class Config:
     locale: str = "en-US"
     references_heading: str = "References"
     references_list: str = "numbered"                 # "numbered", "bulleted" or "plain"
+    better_bibtex: bool = True                        # read Better BibTeX keys from the Zotero app
+    better_bibtex_url: str = "http://127.0.0.1:23119/better-bibtex/json-rpc"
     watch_pages: list = field(default_factory=list)   # empty = every page shared with the integration
     cache_dir: Path = field(default_factory=lambda: Path.home() / ".cache" / "zotion")
     source_path: Path | None = None
@@ -172,9 +174,44 @@ class Zotero:
         for it in changed:
             state["items"][it["key"]] = {k: it.get(k) for k in ("key", "version", "data", "citation", "bib")}
         state["version"] = max(version, state["version"])
+        if self.cfg.better_bibtex and not self.cfg.zotero_library_type.startswith("group"):
+            fresh = better_bibtex_keys(list(state["items"]), self.cfg.better_bibtex_url)
+            if fresh:                              # Zotero closed? keep the keys we saw last time
+                state["bbt"] = fresh
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps(state))
-        return Library([v for v in state["items"].values() if v["data"]["itemType"] not in SKIP_TYPES])
+        bbt = state.get("bbt", {})
+        items = []
+        for v in state["items"].values():
+            if v["data"]["itemType"] in SKIP_TYPES:
+                continue
+            if v["key"] in bbt:
+                v["bbt"] = bbt[v["key"]]
+            items.append(v)
+        lib = Library(items)
+        lib.better_bibtex = bool(bbt)
+        return lib
+
+
+def better_bibtex_keys(item_keys: list[str], url: str) -> dict[str, str]:
+    """Ask Better BibTeX, running inside the Zotero app on this computer, for its
+    citation keys. Its keys only live in the app (they never reach zotero.org
+    unless pinned), so this is the only way to see them. {} if Zotero is closed."""
+    s = requests.Session()
+    s.trust_env = False                        # localhost: never through a proxy
+    out: dict[str, str] = {}
+    try:
+        for i in range(0, len(item_keys), 500):
+            r = s.post(url, timeout=5, headers={"Accept": "application/json"},
+                       json={"jsonrpc": "2.0", "id": 1, "method": "item.citationkey",
+                             "params": [item_keys[i:i + 500]]})
+            result = r.json().get("result") or {}
+            for k, v in result.items():        # keys come back as "ITEMKEY" or "1:ITEMKEY"
+                if isinstance(v, str) and v:
+                    out[k.split(":")[-1]] = v
+    except (requests.RequestException, ValueError, AttributeError):
+        return {}
+    return out
 
 
 # --------------------------------------------------------------------------- items
@@ -186,21 +223,32 @@ def _fold(s: str) -> str:
     return re.sub(r"[^\w]+", " ", s).strip()
 
 
-def citekey(item: dict) -> str | None:
-    d = item["data"]
+def citekeys(item: dict) -> list[str]:
+    """Every citation key an item goes by: Better BibTeX's (from the Zotero app),
+    Zotero's own Citation Key field, and a pinned key in Extra."""
+    d, keys = item["data"], []
+    if item.get("bbt"):
+        keys.append(item["bbt"])
     if d.get("citationKey"):
-        return d["citationKey"]
+        keys.append(d["citationKey"])
     m = re.search(r"^\s*Citation Key:\s*(\S+)", d.get("extra", ""), re.M)
-    return m.group(1) if m else None
+    if m:
+        keys.append(m.group(1))
+    return list(dict.fromkeys(keys))
+
+
+def citekey(item: dict) -> str | None:
+    keys = citekeys(item)
+    return keys[0] if keys else None
 
 
 class Library:
     def __init__(self, items: list[dict]):
         self.by_key = {i["key"]: i for i in items}
         self.by_cite = {}
+        self.better_bibtex = False
         for i in items:
-            ck = citekey(i)
-            if ck:
+            for ck in citekeys(i):
                 self.by_cite[ck] = i
                 self.by_cite.setdefault(ck.lower(), i)
 
@@ -222,7 +270,7 @@ class Library:
                 d = it["data"]
                 names = " ".join(c.get("lastName") or c.get("name", "") for c in d.get("creators", []))
                 it["_hay"] = _fold(" ".join([names, d.get("title", ""), str(year(it) or ""),
-                                             citekey(it) or "", it["key"],
+                                             " ".join(citekeys(it)), it["key"],
                                              d.get("publicationTitle", ""), d.get("shortTitle", ""),
                                              " ".join(t["tag"] for t in d.get("tags", []))]))
             hay = it["_hay"]
@@ -677,6 +725,9 @@ def cmd_find(cfg: Config, args):
         print(f"…and {len(hits) - 25} more. Add a word or the year to narrow it.")
     if not hits:
         print("No paper matches. Try fewer or different words.")
+    elif not any(citekeys(it) for it in hits):
+        print("\nThese are Zotero item keys (they work in [@…] too). To see your Better BibTeX keys,\n"
+              "open Zotero once with Better BibTeX installed and run this again.")
 
 
 _POOL = None

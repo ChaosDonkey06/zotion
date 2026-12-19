@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zotion"
-version = "0.5.0"
+version = "0.6.0"
 description = "Cite your Zotero library inside Notion: [@citekey] placeholders become formatted citations and a References list, live."
 readme = "README.md"
 requires-python = ">=3.11"
