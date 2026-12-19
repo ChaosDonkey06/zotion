@@ -629,7 +629,7 @@ def _run_script(tmp_path, cayw, zotion_url):
     import subprocess, os
     from importlib.resources import files
     script = tmp_path / "zotion-cite"
-    script.write_text(files("zotion").joinpath("zotion-cite.sh").read_text())
+    script.write_text(files("zotion").joinpath("zotion-cite.sh").read_text(encoding="utf-8"), encoding="utf-8")
     script.chmod(0o755)
     bin_ = tmp_path / "bin"
     bin_.mkdir(exist_ok=True)
@@ -644,7 +644,7 @@ def _run_script(tmp_path, cayw, zotion_url):
     env.pop("http_proxy", None); env.pop("HTTP_PROXY", None)
     env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
     r = subprocess.run([str(script)], env=env, capture_output=True, text=True, timeout=20)
-    return r, (log.read_text() if log.exists() else "")
+    return r, (log.read_text(encoding="utf-8") if log.exists() else "")
 
 
 def test_hotkey_script_end_to_end(tmp_path, monkeypatch):
@@ -670,7 +670,7 @@ def test_hotkey_script_without_service(tmp_path):
     cayw, _ = _fake_cayw("[@pascual2020]")
     r, log = _run_script(tmp_path, cayw, f"http://127.0.0.1:{_free_port()}")      # nothing listening
     assert r.returncode == 0, r.stderr
-    assert (tmp_path / "pbcopy.txt").read_text() == "[@pascual2020]"             # zotion formats it later
+    assert (tmp_path / "pbcopy.txt").read_text(encoding="utf-8") == "[@pascual2020]"             # zotion formats it later
     assert 'keystroke "v"' in log
 
 
@@ -683,4 +683,4 @@ def test_hotkey_script_zotero_closed(tmp_path):
 def test_install_cite_script(tmp_path, monkeypatch):
     monkeypatch.setattr(z, "CITE_SCRIPT", tmp_path / "bin" / "zotion-cite")
     p = z.install_cite_script()
-    assert p.exists() and p.stat().st_mode & 0o111 and p.read_text().startswith("#!/bin/bash")
+    assert p.exists() and p.stat().st_mode & 0o111 and p.read_text(encoding="utf-8").startswith("#!/bin/bash")

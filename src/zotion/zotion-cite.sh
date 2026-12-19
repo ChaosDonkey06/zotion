@@ -2,7 +2,7 @@
 # zotion-cite: insert a formatted citation at the cursor, instantly, in any app.
 #
 # Opens Zotero's citation picker (Better BibTeX "Cite as you Write"), then pastes
-# the formatted citation, e.g. (García-Carreras et al., 2022), as a link. The link
+# the formatted citation, e.g. (Garcia-Carreras et al., 2022), as a link. The link
 # carries the paper's Zotero key, so zotion adds it to the page's References.
 # No Python here: bash, curl and AppleScript. Bind it to a keyboard shortcut
 # (see the README, "Instant citations").
@@ -34,7 +34,8 @@ fi
 html=$(curl -s -f -m 2 --get --data-urlencode "cite=$picked" "$ZOTION/cite.html")
 if [ -n "$html" ]; then
   hex=$(printf '%s' "<meta charset=\"utf-8\">$html" | od -An -v -tx1 | tr -d ' \n')
-  "$OSASCRIPT" -e "set the clipboard to «data HTML$hex»" >/dev/null
+  lq=$(printf '\302\253'); rq=$(printf '\302\273')   # AppleScript's chevrons, kept out of this file
+  "$OSASCRIPT" -e "set the clipboard to ${lq}data HTML$hex${rq}" >/dev/null
 else
   printf '%s' "$picked" | pbcopy  # zotion not running: paste [@key] and let it format later
 fi

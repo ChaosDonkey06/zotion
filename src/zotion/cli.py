@@ -1199,7 +1199,8 @@ def install_cite_script() -> Path:
     """Copy the instant-citation shell script to ~/.local/bin/zotion-cite."""
     from importlib.resources import files
     CITE_SCRIPT.parent.mkdir(parents=True, exist_ok=True)
-    CITE_SCRIPT.write_text(files("zotion").joinpath("zotion-cite.sh").read_text())
+    CITE_SCRIPT.write_text(files("zotion").joinpath("zotion-cite.sh").read_text(encoding="utf-8"),
+                           encoding="utf-8")
     CITE_SCRIPT.chmod(0o755)
     return CITE_SCRIPT
 
