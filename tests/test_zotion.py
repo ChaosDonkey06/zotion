@@ -210,31 +210,62 @@ def test_settle_and_no_self_wakeup(tmp_path):
     assert fn.writes == before and not r.bibliography_changed   # nothing to do -> zero writes
 
 
-def test_watch_loop_one_cycle(tmp_path, monkeypatch):
+def _run_watch(monkeypatch, cfg, fn, cycles, between=None, **kw):
+    """Run the watch loop for a fixed number of fast cycles."""
+    notes, n = [], [0]
+
+    def fake_sleep(s):
+        n[0] += 1
+        if between:
+            between(n[0])
+        if n[0] >= cycles:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(z, "Zotero", FakeZotero)
+    monkeypatch.setattr(z, "Notion", lambda c: fn)
+    monkeypatch.setattr(z, "notify", lambda t, m: notes.append(m))
+    monkeypatch.setattr(z.time, "sleep", fake_sleep)
+    args = dict(fast=3, quiet=0, interval=15, hot_minutes=15, lookback=60)
+    args.update(kw)
+    z.cmd_watch(cfg, types.SimpleNamespace(**args))
+    return notes
+
+
+def _watch_env(tmp_path, text):
     import time as _t
     cfg = z.Config(zotero_api_key="k", zotero_library_id="1", notion_token="t",
                    notion_database_id="d" * 32, cache_dir=tmp_path)
-    old = _t.time() - 600
-    b = para("b1", "Cite [@pascual2020; @nobody2000] and [@anderson1991].")
-    b["last_edited_time"] = stamp(old)
     meta = [
         {"id": PAGE, "last_edited_time": stamp(_t.time() - 60), "parent": {"type": "workspace"},
          "properties": {"title": {"type": "title", "title": [{"plain_text": "Manuscript"}]}}},
         {"id": "ref-page", "last_edited_time": stamp(_t.time()), "parent": {"database_id": "d" * 32},
          "properties": {}},
     ]
-    fn = CountingNotion(cfg, {PAGE: [b]}, meta)
-    notes = []
-    monkeypatch.setattr(z, "Zotero", FakeZotero)
-    monkeypatch.setattr(z, "Notion", lambda c: fn)
-    monkeypatch.setattr(z, "notify", lambda t, m: notes.append(m))
-    monkeypatch.setattr(z.time, "sleep", lambda s: (_ for _ in ()).throw(KeyboardInterrupt))
-    z.cmd_watch(cfg, types.SimpleNamespace(interval=20, settle=10, lookback=60))
+    return cfg, CountingNotion(cfg, {PAGE: [para("b1", text)]}, meta)
+
+
+def test_watch_formats_within_two_cycles(tmp_path, monkeypatch):
+    cfg, fn = _watch_env(tmp_path, "Cite [@pascual2020; @nobody2000] and [@anderson1991].")
+    notes = _run_watch(monkeypatch, cfg, fn, cycles=2)
     t = texts(fn)
-    # the bracket with an unknown key is left as typed; the other is formatted
+    # first look records the text, second look (3 s later, unchanged) formats it
     assert t[0] == "Cite [@pascual2020; @nobody2000] and (Anderson, 1991)."
-    assert t[1] == "References" and len(t) == 3            # only the formatted citation is listed
+    assert t[1] == "References" and len(t) == 3
     assert notes and "nobody2000" in notes[0]
+
+
+def test_watch_waits_while_text_keeps_changing(tmp_path, monkeypatch):
+    cfg, fn = _watch_env(tmp_path, "Typing [@anderson1991]")
+    seen = []
+
+    def between(i):
+        seen.append(texts(fn)[0])
+        if i <= 2:                                   # you keep typing for two cycles
+            fn.blocks[PAGE][0] = para("b1", "Typing [@anderson1991]" + " more" * i)
+    _run_watch(monkeypatch, cfg, fn, cycles=4, between=between)
+    assert seen[:3] == ["Typing [@anderson1991]", "Typing [@anderson1991] more",
+                        "Typing [@anderson1991] more more"]     # untouched while it changes
+    assert texts(fn)[0] == "Typing (Anderson, 1991) more more"    # formatted once it settles
 
 
 # ----------------------------------------------------------------- [?search] citations

@@ -707,7 +707,7 @@ def pick_list_blocks(src_id: str, raw: str, matches: list[dict], zot: "Zotero") 
 
 def process_page(cfg: Config, notion: "Notion", zot: "Zotero", lib: Library, ref_pages: dict,
                  page: str, dry_run=False, bibliography=True, settle: float | None = None,
-                 now: float | None = None) -> PageResult:
+                 now: float | None = None, ready=None) -> PageResult:
     """Format citations on one page, handle [?search] pick lists, and refresh References.
     settle: leave blocks alone if edited less than this many seconds ago
     (Notion timestamps are rounded down to the minute, so 60 s is added)."""
@@ -734,7 +734,11 @@ def process_page(cfg: Config, notion: "Notion", zot: "Zotero", lib: Library, ref
 
     for b in blocks:
         t = b["type"]
-        if t not in RICH_TEXT_BLOCKS or b["id"] in skip or b["id"] in pick_ids:
+        if b["id"] in pick_ids:
+            if ready is not None:
+                ready(b)                     # a tick counts as activity on the page
+            continue
+        if t not in RICH_TEXT_BLOCKS or b["id"] in skip:
             continue
         rich = b[t].get("rich_text", [])
         if t in HEADINGS and plain(rich).strip().lower() == heading:
@@ -745,8 +749,11 @@ def process_page(cfg: Config, notion: "Notion", zot: "Zotero", lib: Library, ref
         new, keys, missing, changed = rewrite_rich_text(rich, lib, link_for, picked, searches)
         cited += keys
         res.unresolved |= set(missing)
-        fresh = settle is not None and bool(b.get("last_edited_time")) and \
-            now - _parse_time(b["last_edited_time"]) < settle + 60
+        if ready is not None:
+            fresh = not ready(b)             # live mode: text unchanged for a few seconds?
+        else:
+            fresh = settle is not None and bool(b.get("last_edited_time")) and \
+                now - _parse_time(b["last_edited_time"]) < settle + 60
         if fresh:
             # you may still be typing here: change nothing, keep its pick lists
             keep_groups |= {k for k in groups if k[0] == src}
@@ -782,7 +789,7 @@ def process_page(cfg: Config, notion: "Notion", zot: "Zotero", lib: Library, ref
     res.references = len(order)
     if bibliography and not dry_run:
         res.bibliography_changed = write_bibliography(
-            notion, page, [lib.by_key[k] for k in order], cfg, link_for, quiet=settle is not None)
+            notion, page, [lib.by_key[k] for k in order], cfg, link_for, quiet=settle is not None or ready is not None)
     return res
 
 
@@ -851,60 +858,86 @@ def changed_pages(notion: "Notion", cfg: Config, since: float) -> list[tuple[str
 
 
 def cmd_watch(cfg: Config, args):
+    """Two speeds. Every `interval` s, ask Notion which pages were edited recently and
+    mark them hot. Every `fast` s, re-read each hot page; a paragraph is formatted once
+    its text has stayed the same for `quiet` s, so you are done typing it."""
     zot, notion = Zotero(cfg), Notion(cfg)
-    interval, settle = args.interval, args.settle
-    log(f"Watching {'pages: ' + ', '.join(cfg.watch_pages) if cfg.watch_pages else 'all pages shared with the integration'} "
-        f"every {interval:g}s (style: {cfg.style})")
-    seen: dict[str, float] = {}               # page id -> last_edited_time we processed
-    dirty: set[str] = set()                   # pages with citations still waiting to settle
-    told: set[tuple[str, str]] = set()        # (page, key) unresolved warnings already shown
+    fast, quiet, interval = args.fast, args.quiet, args.interval
+    hot_for = args.hot_minutes * 60
+    log(f"Watching {'pages: ' + ', '.join(cfg.watch_pages) if cfg.watch_pages else 'all pages shared with the integration'}: "
+        f"active pages every {fast:g}s, formatting after {quiet:g}s without typing (style: {cfg.style})")
+    hot: dict[str, dict] = {}                 # page id -> {"until": t, "title": str}
+    stable: dict[tuple, tuple] = {}           # (page, block) -> (text signature, unchanged since)
+    told: set[tuple[str, str]] = set()
     since = time.time() - args.lookback * 60
-    lib, ref_pages, last_lib = None, {}, 0.0
+    last_discover = last_lib = 0.0
+    lib, ref_pages = None, {}
+
     while True:
         try:
-            if lib is None or time.time() - last_lib > max(interval, 30):
+            now = time.time()
+            if lib is None or now - last_lib > 30:
                 lib = zot.library_index()
                 ref_pages = notion.reference_pages(cfg.notion_database_id)
-                last_lib = time.time()
-            check_from = since - 120          # small overlap: Notion timestamps are per-minute
-            since = time.time()
-            todo = {}
-            for pid, edited, title in changed_pages(notion, cfg, check_from):
-                if seen.get(pid) != edited or pid in dirty:
-                    todo[pid] = (edited, title)
-            for pid in dirty - set(todo):
-                todo[pid] = (seen.get(pid, 0), "")
-            for pid, (edited, title) in todo.items():
+                last_lib = now
+            if now - last_discover >= interval:
+                check_from, since = since - 120, now     # overlap: Notion times are per-minute
+                for pid, edited, title in changed_pages(notion, cfg, check_from):
+                    hot.setdefault(pid, {"title": title})["until"] = now + hot_for
+                    hot[pid]["title"] = title or hot[pid].get("title", "")
+                for ref in cfg.watch_pages:              # listed pages are always hot
+                    hot.setdefault(notion_id(ref), {"title": ""})["until"] = now + hot_for
+                last_discover = now
+
+            for pid in list(hot):
+                info, activity = hot[pid], [0]
+
+                def ready(b, pid=pid, activity=activity):
+                    t = b["type"]
+                    sig = (t, plain(b[t].get("rich_text", [])), bool(b[t].get("checked")))
+                    prev = stable.get((pid, b["id"]))
+                    if prev is None or prev[0] != sig:
+                        stable[(pid, b["id"])] = (sig, time.time())
+                        activity[0] += prev is not None   # a real edit, not a first sighting
+                        return False
+                    return time.time() - prev[1] >= quiet
+
                 try:
-                    r = process_page(cfg, notion, zot, lib, ref_pages, pid, settle=settle)
-                except SystemExit as e:       # e.g. page deleted or integration removed
-                    log(f"skip {title or pid}: {e}")
-                    dirty.discard(pid)
+                    r = process_page(cfg, notion, zot, lib, ref_pages, pid, ready=ready)
+                except SystemExit as e:                  # page deleted or no longer shared
+                    log(f"skip {info.get('title') or pid}: {e}")
+                    hot.pop(pid, None)
                     continue
-                seen[pid] = edited
-                (dirty.add if r.pending else dirty.discard)(pid)
+                title = info.get("title") or pid
+                if activity[0] or r.pending or r.edits:
+                    info["until"] = time.time() + hot_for  # still being worked on
+                elif time.time() > info["until"]:
+                    hot.pop(pid, None)
+                    for k in [k for k in stable if k[0] == pid]:
+                        del stable[k]
+                    continue
                 if r.edits or r.bibliography_changed:
-                    log(f"{title or pid}: {r.edits} citation block(s) formatted, "
-                        f"{r.references} reference(s){', bibliography updated' if r.bibliography_changed else ''}")
+                    log(f"{title}: {r.edits} change(s), {r.references} reference(s)"
+                        f"{', bibliography updated' if r.bibliography_changed else ''}")
                 for raw, n in r.choices:
-                    log(f"{title or pid}: [?{raw}] matches {n} papers, pick list added")
+                    log(f"{title}: [?{raw}] matches {n} papers, pick list added")
                 for raw in r.no_match:
                     if (pid, "?" + raw) not in told:
                         told.add((pid, "?" + raw))
-                        log(f"{title or pid}: no paper matches [?{raw}]")
+                        log(f"{title}: no paper matches [?{raw}]")
                         notify("zotion", f"No paper in your Zotero library matches “{raw}”")
                 for key in r.unresolved:
                     if (pid, key) not in told:
                         told.add((pid, key))
-                        log(f"{title or pid}: @{key} not found in Zotero")
-                        notify("zotion", f"@{key} isn't in your Zotero library ({title or 'Notion page'})")
+                        log(f"{title}: @{key} not found in Zotero")
+                        notify("zotion", f"@{key} isn't in your Zotero library ({title})")
         except (requests.RequestException, SystemExit) as e:
             log(f"error (will retry): {e}")
         except KeyboardInterrupt:
             log("stopped")
             return
         try:
-            time.sleep(interval)
+            time.sleep(fast)
         except KeyboardInterrupt:
             log("stopped")
             return
@@ -923,7 +956,7 @@ def cmd_install_service(cfg: Config, args):
     plist = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
     logf = Path.home() / "Library/Logs/zotion.log"
     prog = [sys.executable, "-m", "zotion", "--config", str(cfg.source_path),
-            "watch", "--interval", str(args.interval)]
+            "watch", "--interval", str(args.interval), "--fast", str(args.fast), "--quiet", str(args.quiet)]
     plist.parent.mkdir(parents=True, exist_ok=True)
     plist.write_bytes(plistlib.dumps({
         "Label": LABEL, "ProgramArguments": prog, "RunAtLoad": True, "KeepAlive": True,
@@ -1040,14 +1073,19 @@ def main(argv=None):
     s.set_defaults(fn=cmd_cite)
 
     s = sub.add_parser("watch", help="keep running and format citations as you write")
-    s.add_argument("--interval", type=float, default=20, help="seconds between checks (default 20)")
-    s.add_argument("--settle", type=float, default=10,
-                   help="leave a paragraph alone until it's been idle this long (default 10 s, plus Notion's 1-min rounding)")
+    s.add_argument("--fast", type=float, default=3, help="seconds between re-reads of pages you're editing (default 3)")
+    s.add_argument("--quiet", type=float, default=3,
+                   help="format a paragraph once its text has been unchanged this long (default 3 s)")
+    s.add_argument("--interval", type=float, default=15, help="seconds between looks for newly edited pages (default 15)")
+    s.add_argument("--hot-minutes", type=float, default=15,
+                   help="keep re-reading a page this many minutes after its last change (default 15)")
     s.add_argument("--lookback", type=float, default=60, help="on start, also check pages edited in the last N minutes")
     s.set_defaults(fn=cmd_watch)
 
     s = sub.add_parser("install-service", help="macOS: run `watch` in the background, starting at login")
-    s.add_argument("--interval", type=float, default=20)
+    s.add_argument("--interval", type=float, default=15)
+    s.add_argument("--fast", type=float, default=3)
+    s.add_argument("--quiet", type=float, default=3)
     s.set_defaults(fn=cmd_install_service)
 
     s = sub.add_parser("uninstall-service", help="macOS: stop and remove the background service")
