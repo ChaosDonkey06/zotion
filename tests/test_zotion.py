@@ -839,3 +839,35 @@ def test_front_app_and_hide_code_on_real_macos():
     assert r.returncode == 0, r.stderr
     r = subprocess.run(["osascript", "-l", "JavaScript", "-e", hide_js], capture_output=True, text=True)
     assert r.returncode == 0 and r.stdout.strip() == "hidden", r.stderr
+
+
+def test_hotkey_double_trigger_opens_picker_once(tmp_path, monkeypatch):
+    """Shortcuts fired twice for one key press: the second run must not reopen the picker."""
+    url = _service(tmp_path, monkeypatch)
+    cayw, calls = _fake_cayw("[@pascual2020]", tmp_path / "front.txt")
+    r1, _ = _run_script(tmp_path, cayw, url)
+    r2, _ = _run_script(tmp_path, cayw, url)             # right after the first
+    assert r1.returncode == 0 and r2.returncode == 0
+    picks = [q for q in calls if "probe" not in q]
+    assert len(picks) == 1                               # Zotero's search opened once
+    log = (tmp_path / "cite.log").read_text(encoding="utf-8")
+    assert "ignored: repeated trigger" in log and log.count("pasted into") == 1
+
+
+def test_hotkey_second_citation_later_still_works(tmp_path, monkeypatch):
+    import time as _t
+    url = _service(tmp_path, monkeypatch)
+    cayw, calls = _fake_cayw("[@pascual2020]", tmp_path / "front.txt")
+    _run_script(tmp_path, cayw, url)
+    (tmp_path / "zotion-cite.last").write_text(str(int(_t.time()) - 5))   # 5 s later
+    _run_script(tmp_path, cayw, url)
+    assert len([q for q in calls if "probe" not in q]) == 2
+
+
+def test_hotkey_concurrent_run_ignored(tmp_path, monkeypatch):
+    url = _service(tmp_path, monkeypatch)
+    cayw, calls = _fake_cayw("[@pascual2020]", tmp_path / "front.txt")
+    (tmp_path / "zotion-cite.lock").mkdir()              # a citation is in progress
+    r, _ = _run_script(tmp_path, cayw, url)
+    assert r.returncode == 0 and not [q for q in calls if "probe" not in q]
+    assert "another citation is in progress" in (tmp_path / "cite.log").read_text(encoding="utf-8")

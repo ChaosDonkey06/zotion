@@ -74,6 +74,25 @@ back() {
   return 1
 }
 
+# One citation per key press. Shortcuts sometimes runs a shortcut twice for one
+# press (the second run starts as the first finishes): ignore a run that starts
+# while another is going, or within a second of the last paste.
+STATE="$(dirname "$LOG")"
+LOCK="$STATE/zotion-cite.lock"
+LAST="$STATE/zotion-cite.last"
+if [ -d "$LOCK" ] && [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+  rmdir "$LOCK" 2>/dev/null           # left over from a run that crashed
+fi
+if ! mkdir "$LOCK" 2>/dev/null; then
+  log "ignored: another citation is in progress"
+  exit 0
+fi
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+if [ -f "$LAST" ] && [ $(( $(date +%s) - $(cat "$LAST" 2>/dev/null || echo 0) )) -le 1 ]; then
+  log "ignored: repeated trigger right after the last citation"
+  exit 0
+fi
+
 front=$(frontapp)
 log "start: in front is '${front:-unknown}'"
 
@@ -86,6 +105,7 @@ fi
 picked=$(curl -s "$CAYW?format=pandoc&brackets=1&minimize=1")
 log "picked: '${picked}'"
 if [ -z "$picked" ]; then        # picker closed without choosing anything
+  date +%s > "$LAST" 2>/dev/null
   back
   exit 0
 fi
@@ -118,5 +138,6 @@ if back; then
 else
   say "Citation copied: click where it goes and press Command-V."
 fi
+date +%s > "$LAST" 2>/dev/null
 curl -s -m 1 "$ZOTION/poke" >/dev/null 2>&1 &
 exit 0
