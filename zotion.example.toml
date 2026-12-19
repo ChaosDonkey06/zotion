@@ -17,6 +17,7 @@ notion_database_id  = ""
 style               = "apa"
 locale              = "en-US"
 references_heading  = "References"
+references_list     = "numbered"    # "numbered" (1. 2. 3.), "bulleted" or "plain"
 
 # Live mode (`watch` / `install-service`): which pages to watch.
 # Leave empty to watch every page you've connected the integration to,

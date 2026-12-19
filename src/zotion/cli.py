@@ -62,6 +62,7 @@ class Config:
     style: str = "apa"
     locale: str = "en-US"
     references_heading: str = "References"
+    references_list: str = "numbered"                 # "numbered", "bulleted" or "plain"
     watch_pages: list = field(default_factory=list)   # empty = every page shared with the integration
     cache_dir: Path = field(default_factory=lambda: Path.home() / ".cache" / "zotion")
     source_path: Path | None = None
@@ -949,14 +950,18 @@ def cmd_uninstall_service(cfg: Config, args):
     print("Stopped and removed the background service.")
 
 
-def bibliography_blocks(items: list[dict], link_for) -> list[dict]:
+LIST_TYPES = {"numbered": "numbered_list_item", "bulleted": "bulleted_list_item", "plain": "paragraph"}
+
+
+def bibliography_blocks(items: list[dict], link_for, kind: str = "numbered") -> list[dict]:
+    btype = LIST_TYPES.get(kind, "numbered_list_item")
     entries = sorted(items, key=lambda i: strip_html(i.get("bib")).lower())
     blocks = []
     for it in entries:
         rich = html_to_rich_text(it.get("bib") or "") or rt(strip_html(it.get("citation")))
         # invisible anchor so the entry links back to its source and can be found again
         rich += rt("\u200b", link=link_for(it))
-        blocks.append({"object": "block", "type": "paragraph", "paragraph": {"rich_text": rich[:100]}})
+        blocks.append({"object": "block", "type": btype, btype: {"rich_text": rich[:100]}})
     return blocks
 
 
@@ -986,7 +991,7 @@ def write_bibliography(notion: Notion, page: str, items: list[dict], cfg: Config
     """Returns True if the page was changed."""
     say = (lambda *_: None) if quiet else print
     h, old = references_section(notion.children(page), cfg.references_heading.strip().lower())
-    blocks = bibliography_blocks(items, link_for)
+    blocks = bibliography_blocks(items, link_for, cfg.references_list)
     if h is None:
         if not blocks:
             return False

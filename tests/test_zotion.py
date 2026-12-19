@@ -120,7 +120,7 @@ def test_end_to_end(tmp_path):
     assert t[3].startswith("Anderson, R. (1991). Ecology.")        # sorted, stale entry gone
     assert t[4].startswith("Pascual, M., & Cascante Vega, J. (2020)")
     assert len(t) == 5
-    ital = [s for s in fn.blocks[PAGE][3]["paragraph"]["rich_text"] if s.get("annotations", {}).get("italic")]
+    ital = [s for s in fn.blocks[PAGE][3]["numbered_list_item"]["rich_text"] if s.get("annotations", {}).get("italic")]
     assert z.plain(ital) == "Ecology"
     link = fn.blocks[PAGE][0]["paragraph"]["rich_text"][1]["text"]["link"]["url"]
     assert link == "https://doi.org/10.1000/xyz#zotero-AAAA1111"
@@ -321,3 +321,27 @@ def test_search_waits_while_typing(tmp_path, monkeypatch):
     assert r.pending == 1 and not r.choices and texts(fn) == ["Typing [?pascual]"]
     r = go(settle=10, now=now + 90)
     assert r.choices == [("pascual", 2)]
+
+
+def test_references_numbered_and_migrates(tmp_path):
+    # a page whose References were written as plain paragraphs by an older version
+    blocks = {PAGE: [
+        para("b1", "Cite [@anderson1991] and [@pascual2020]."),
+        {"id": "h1", "type": "heading_2", "has_children": False,
+         "heading_2": {"rich_text": [{"type": "text", "text": {"content": "References"}, "plain_text": "References"}]}},
+        para("old", "Anderson, R. (1991). Ecology."),
+    ]}
+    fn = run(tmp_path, blocks)
+    refs = fn.blocks[PAGE][2:]
+    assert [b["type"] for b in refs] == ["numbered_list_item", "numbered_list_item"]
+    assert texts(fn)[2].startswith("Anderson") and texts(fn)[3].startswith("Pascual")
+    fn = run(tmp_path, None, fn)                          # stable on re-run
+    assert [b["type"] for b in fn.blocks[PAGE][2:]] == ["numbered_list_item"] * 2
+
+
+def test_references_plain_option():
+    items = [ITEMS[1]]
+    blk = z.bibliography_blocks(items, lambda i: "https://x.org#zotero-" + i["key"], "plain")
+    assert blk[0]["type"] == "paragraph"
+    blk = z.bibliography_blocks(items, lambda i: "https://x.org#zotero-" + i["key"], "bulleted")
+    assert blk[0]["type"] == "bulleted_list_item"

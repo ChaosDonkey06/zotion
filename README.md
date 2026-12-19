@@ -142,6 +142,8 @@ A key that doesn't match anything is left exactly as typed and reported.
   (configurable). Everything under it, up to the next heading of the same or
   higher level or a divider, is replaced. Don't write your own notes there.
   If the heading doesn't exist, it's added at the end of the page.
+- **The list is numbered** (1. 2. 3.) and sorted alphabetically. Set
+  `references_list = "bulleted"` or `"plain"` in the config for bullets or plain paragraphs.
 - **Formatting comes from Zotero's citation server**, so italics and the chosen
   CSL style are applied exactly as Zotero would.
 - **The library is cached** in `~/.cache/zotion/` and refreshed incrementally,
