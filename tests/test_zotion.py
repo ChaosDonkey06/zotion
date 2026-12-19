@@ -225,7 +225,8 @@ def _run_watch(monkeypatch, cfg, fn, cycles, between=None, **kw):
     monkeypatch.setattr(z, "Notion", lambda c: fn)
     monkeypatch.setattr(z, "notify", lambda t, m: notes.append(m))
     monkeypatch.setattr(z.time, "sleep", fake_sleep)
-    args = dict(fast=3, quiet=0, interval=15, hot_minutes=15, lookback=60)
+    args = dict(fast=3, quiet=0, interval=15, hot_minutes=15, lookback=720,
+                warm_hours=12, warm_every=0, warm_max=10)
     args.update(kw)
     z.cmd_watch(cfg, types.SimpleNamespace(**args))
     return notes
@@ -454,3 +455,32 @@ def test_rate_limiter():
     t[0] += 10
     rl.wait()                                 # refilled after idling
     assert len(slept) == 1
+
+
+def test_warm_page_goes_hot_without_search(tmp_path, monkeypatch):
+    """A page edited hours ago is kept warm; editing it again is noticed by the cheap
+    check, without waiting for Notion's search to report it."""
+    import time as _t
+    cfg = z.Config(zotero_api_key="k", zotero_library_id="1", notion_token="t", cache_dir=tmp_path)
+    meta = [{"id": PAGE, "last_edited_time": stamp(_t.time() - 7200), "parent": {"type": "workspace"},
+             "properties": {"title": {"type": "title", "title": [{"plain_text": "Manuscript"}]}}}]
+    fn = CountingNotion(cfg, {PAGE: [para("b1", "Draft text.")]}, meta)
+    seen = []
+
+    def between(i):
+        seen.append(texts(fn)[0])
+        if i == 1:                                   # you come back and add a citation
+            fn.blocks[PAGE][0] = para("b1", "Draft text [@anderson1991].")
+    _run_watch(monkeypatch, cfg, fn, cycles=3, between=between)
+    assert texts(fn)[0] == "Draft text (Anderson, 1991)."
+
+
+def test_find_uses_local_library(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(sys.modules[__name__], "ITEMS", ITEMS + [EXTRA])
+    monkeypatch.setattr(z, "Zotero", FakeZotero)
+    cfg = z.Config(zotero_api_key="k", zotero_library_id="1", cache_dir=tmp_path)
+    z.cmd_find(cfg, types.SimpleNamespace(query=["pascual", "nino"]))
+    out = capsys.readouterr().out
+    assert "(Pascual, 2018)" in out and "dengue" not in out
+    z.cmd_find(cfg, types.SimpleNamespace(query=["zebra"]))
+    assert "No paper matches" in capsys.readouterr().out

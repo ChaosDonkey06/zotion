@@ -91,7 +91,7 @@ creates one; paste the printed id into `notion_database_id` and run `zotion sync
 
 | Command | What it does |
 |---|---|
-| `zotion find pascual dengue` | Search Zotero and print the `@citekey` to type |
+| `zotion find pascual dengue` | Search your library (instantly, from a local copy) and print the `@citekey` to type |
 | `zotion cite <page url>` | Format every citation on the page and rebuild **References** |
 | `zotion cite <page url> --dry-run` | Preview the changes without writing anything |
 | `zotion sync --collection "Thesis"` | Upsert a collection (or the whole library) into the database |
@@ -182,9 +182,10 @@ including the Notion app on your phone, as long as your Mac is on.
   same for 2 seconds. The References list is edited in place, so adding a paper
   inserts one entry instead of rewriting the list. A page stays "active" for 15
   minutes after its last change.
-- **The first citation on a page can take longer** (usually 5–20 s): zotion learns
-  a page is being edited from Notion's search, which can lag. After that it's
-  seconds. Pages listed under `watch_pages` are always active, with no lag.
+- **Pages you worked on today are always close at hand.** Any page edited in the
+  last 12 hours gets a cheap check every few seconds, so coming back to it is
+  noticed within ~5 s. Only a page you haven't touched in 12 hours waits on
+  Notion's search, which can lag 5–20 s, for its first citation. Pages listed under `watch_pages` are always active, with no lag.
 - **Tuning:** `--quiet` (seconds without typing before formatting, default 2) and
   `--fast` (seconds between re-reads, default 1). Give them to `install-service`,
   for example `zotion install-service --quiet 5`. If zotion ever formats a

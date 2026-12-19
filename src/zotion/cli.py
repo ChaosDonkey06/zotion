@@ -668,9 +668,15 @@ def cmd_sync(cfg: Config, args):
 
 
 def cmd_find(cfg: Config, args):
-    zot = Zotero(cfg)
-    for it in zot.search(" ".join(args.query)):
+    """Searches the local copy of your library: instant after the first run."""
+    lib = Zotero(cfg).library_index()
+    hits = lib.search(" ".join(args.query))
+    for it in hits[:25]:
         print(f"@{citekey(it) or it['key']:<28} {strip_html(it.get('citation')):<30} {(it['data'].get('title') or '')[:70]}")
+    if len(hits) > 25:
+        print(f"…and {len(hits) - 25} more. Add a word or the year to narrow it.")
+    if not hits:
+        print("No paper matches. Try fewer or different words.")
 
 
 _POOL = None
@@ -923,7 +929,20 @@ def cmd_watch(cfg: Config, args):
     log(f"Watching {'pages: ' + ', '.join(cfg.watch_pages) if cfg.watch_pages else 'all pages shared with the integration'}: "
         f"active pages every {fast:g}s, formatting after {quiet:g}s without typing (style: {cfg.style})")
     hot: dict[str, dict] = {}                 # page id -> {"until": t, "title": str}
+    # Pages edited in the last few hours. Each gets one cheap read every few seconds,
+    # so the moment you touch one again it goes hot, without waiting on Notion's
+    # search index (which can lag by 10–20 s).
+    warm: dict[str, dict] = {}                # page id -> {"sig", "next", "seen", "title"}
+    warm_keep = args.warm_hours * 3600
     stable: dict[tuple, tuple] = {}           # (page, block) -> (text signature, unchanged since)
+
+    def make_warm(pid, title, seen):
+        if pid not in warm:
+            warm[pid] = {"sig": None, "next": 0.0, "title": title, "seen": seen}
+        warm[pid]["seen"] = max(warm[pid]["seen"], seen)
+        if len(warm) > args.warm_max:         # keep only the most recently edited pages
+            for old_pid in sorted(warm, key=lambda k: warm[k]["seen"])[:len(warm) - args.warm_max]:
+                warm.pop(old_pid, None)
     told: set[tuple[str, str]] = set()
     since = time.time() - args.lookback * 60
     last_discover = 0.0
@@ -954,11 +973,34 @@ def cmd_watch(cfg: Config, args):
             if now - last_discover >= interval:
                 check_from, since = since - 120, now     # overlap: Notion times are per-minute
                 for pid, edited, title in changed_pages(notion, cfg, check_from):
-                    hot.setdefault(pid, {"title": title})["until"] = now + hot_for
-                    hot[pid]["title"] = title or hot[pid].get("title", "")
+                    if now - edited < hot_for or pid in hot:
+                        hot.setdefault(pid, {"title": title})["until"] = now + hot_for
+                        hot[pid]["title"] = title or hot[pid].get("title", "")
+                    elif now - edited < warm_keep:
+                        make_warm(pid, title, edited)
                 for ref in cfg.watch_pages:              # listed pages are always hot
                     hot.setdefault(notion_id(ref), {"title": ""})["until"] = now + hot_for
                 last_discover = now
+
+            # warm pages: one read of the top-level blocks; any change makes the page hot
+            spacing = args.warm_every * max(1.0, len(warm) / 5)    # stays under ~1 call/s
+            for pid in list(warm):
+                w = warm[pid]
+                if pid in hot or time.time() < w["next"]:
+                    continue
+                if time.time() - w["seen"] > warm_keep:
+                    warm.pop(pid)
+                    continue
+                w["next"] = time.time() + spacing
+                try:
+                    sig = tuple(_signature(b) for b in notion.children(pid))
+                except SystemExit:
+                    warm.pop(pid)
+                    continue
+                if w["sig"] is not None and sig != w["sig"]:
+                    hot[pid] = {"title": w["title"], "until": time.time() + hot_for}
+                    w["seen"] = time.time()
+                w["sig"] = sig
 
             for pid in list(hot):
                 info, activity = hot[pid], [0]
@@ -983,9 +1025,11 @@ def cmd_watch(cfg: Config, args):
                 if activity[0] or r.pending or r.edits:
                     info["until"] = time.time() + hot_for  # still being worked on
                 elif time.time() > info["until"]:
-                    hot.pop(pid, None)
+                    hot.pop(pid, None)            # quiet for a while: back to warm
                     for k in [k for k in stable if k[0] == pid]:
                         del stable[k]
+                    make_warm(pid, info.get("title", ""), time.time())
+                    warm[pid]["sig"] = None
                     continue
                 if r.edits or r.bibliography_changed:
                     log(f"{title}: {r.edits} change(s), {r.references} reference(s)"
@@ -1181,7 +1225,13 @@ def main(argv=None):
     s.add_argument("--interval", type=float, default=5, help="seconds between looks for newly edited pages (default 5)")
     s.add_argument("--hot-minutes", type=float, default=15,
                    help="keep re-reading a page this many minutes after its last change (default 15)")
-    s.add_argument("--lookback", type=float, default=60, help="on start, also check pages edited in the last N minutes")
+    s.add_argument("--lookback", type=float, default=720,
+                   help="on start, pick up pages edited in the last N minutes (default 720 = 12 h)")
+    s.add_argument("--warm-hours", type=float, default=12,
+                   help="keep an eye on pages edited in the last N hours (default 12)")
+    s.add_argument("--warm-every", type=float, default=4,
+                   help="seconds between cheap checks of those pages (default 4)")
+    s.add_argument("--warm-max", type=int, default=10, help="most pages to keep an eye on (default 10)")
     s.set_defaults(fn=cmd_watch)
 
     s = sub.add_parser("install-service", help="macOS: run `watch` in the background, starting at login")
