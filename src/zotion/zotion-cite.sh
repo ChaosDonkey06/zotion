@@ -29,23 +29,48 @@ function run(argv) {
   return "ok";
 }'
 
-# Which app is in front, by bundle id. lsappinfo asks macOS directly, so it needs
-# no "control other apps" permission (System Events would).
+ZOTERO_ID="org.zotero.zotero"
+
+# Which app is in front, by bundle id. NSWorkspace answers from anywhere, Shortcuts
+# included, with no permission; lsappinfo is the fallback.
 frontapp() {
-  lsappinfo info -only bundleid "$(lsappinfo front 2>/dev/null)" 2>/dev/null |
-    sed -n 's/.*"CFBundleIdentifier"="\([^"]*\)".*/\1/p'
+  b=$("$OSASCRIPT" -l JavaScript -e 'ObjC.import("AppKit");
+var a = $.NSWorkspace.sharedWorkspace.frontmostApplication;
+a.isNil() ? "" : ObjC.unwrap(a.bundleIdentifier)' 2>/dev/null)
+  if [ -z "$b" ]; then
+    b=$(lsappinfo info -only bundleid "$(lsappinfo front 2>/dev/null)" 2>/dev/null |
+        sed -n 's/.*"CFBundleIdentifier" *= *"\([^"]*\)".*/\1/p')
+  fi
+  printf '%s' "$b"
 }
 
-# Bring back the app you were typing in, and wait until it really is in front,
-# so the paste lands there and not in Zotero.
+# Hide Zotero: macOS then brings back the app you were using before it.
+hide_zotero() {
+  "$OSASCRIPT" -l JavaScript -e 'ObjC.import("AppKit");
+var apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier("org.zotero.zotero");
+for (var i = 0; i < apps.count; i++) { apps.objectAtIndex(i).hide; }
+"hidden"' >/dev/null 2>&1
+}
+
+# Get back to the app you were typing in, and make sure it's in front before pasting.
 back() {
-  [ -z "$front" ] && return 1
-  open -b "$front" 2>/dev/null
+  if [ -n "$front" ] && [ "$front" != "$ZOTERO_ID" ]; then
+    open -b "$front" 2>/dev/null
+  else
+    hide_zotero
+  fi
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    [ "$(frontapp)" = "$front" ] && return 0
+    now=$(frontapp)
+    if [ -n "$front" ] && [ "$now" = "$front" ]; then return 0; fi
+    if [ -z "$front" ] && [ -n "$now" ] && [ "$now" != "$ZOTERO_ID" ]; then front=$now; return 0; fi
     sleep 0.1
   done
-  log "could not bring $front back to the front (in front now: $(frontapp))"
+  if [ -z "$(frontapp)" ]; then          # macOS won't say which app is in front: Zotero is hidden, paste anyway
+    log "front app unknown; Zotero hidden, pasting into whatever is in front"
+    front="(unknown)"
+    return 0
+  fi
+  log "could not get back to ${front:-your app} (in front now: $(frontapp))"
   return 1
 }
 

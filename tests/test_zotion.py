@@ -628,7 +628,11 @@ def _fake_cayw(picked, front_file=None):
     return f"http://127.0.0.1:{port}/better-bibtex/cayw", calls
 
 
-def _run_script(tmp_path, cayw, zotion_url, keystrokes_allowed=True, focus_returns=True, clipboard_works=True):
+def _run_script(tmp_path, cayw, zotion_url, keystrokes_allowed=True, focus_returns=True,
+                clipboard_works=True, front_unknown=None):
+    """Runs the real zotion-cite script with stand-ins for the macOS tools.
+    front_unknown: None (macOS always says which app is in front), "start" (it can't
+    tell at first, as seen from Shortcuts) or "always"."""
     import subprocess, os
     from importlib.resources import files
     script = tmp_path / "zotion-cite"
@@ -638,22 +642,40 @@ def _run_script(tmp_path, cayw, zotion_url, keystrokes_allowed=True, focus_retur
     bin_.mkdir(exist_ok=True)
     log, front = tmp_path / "osa.log", tmp_path / "front.txt"
     front.write_text("notion.id")                      # you're typing in Notion
-    # stand-ins for the macOS tools: they record what they were asked to do
+    unknown = tmp_path / "front_unknown"
+    if front_unknown == "start":
+        unknown.write_text("once")
+    elif front_unknown == "always":
+        unknown.write_text("always")
+    # what the front-app question answers
+    # osascript and lsappinfo both stay silent while the flag exists; "once" is
+    # cleared by the last question a single frontapp() asks (lsappinfo info)
+    ask_front = 'if [ -f "{u}" ]; then exit 0; fi; cat "{f}"'.format(u=unknown, f=front)
     deny = "" if keystrokes_allowed else (
         'case "$2" in *keystroke*) echo "execution error: osascript is not allowed to send keystrokes. (1002)" >&2; exit 1;; esac\n')
     clip_fails = 'exit 1\n' if not clipboard_works else ''
+    restore = 'echo notion.id > "' + str(front) + '"\n' if focus_returns else ''
     (bin_ / "osascript").write_text(
         '#!/bin/bash\n'
-        'if [ "$1" = "-l" ]; then\n'                  # the clipboard call: -l JavaScript -e JS html text
-        '  case "$4" in *NSPasteboardTypeHTML*) ;; *) exit 9;; esac\n'
-        '  ' + clip_fails +
-        '  printf "CLIPBOARD html=%s\\nCLIPBOARD text=%s\\n---\\n" "$5" "$6" >> "' + str(log) + '"; echo ok; exit 0\n'
+        'if [ "$1" = "-l" ]; then\n'
+        '  case "$4" in\n'
+        '    *frontmostApplication*) ' + ask_front + '; exit 0;;\n'
+        '    *NSRunningApplication*) printf "HIDE ZOTERO\\n---\\n" >> "' + str(log) + '"; ' + restore.strip() + '\n exit 0;;\n'
+        '    *NSPasteboardTypeHTML*) ' + clip_fails +
+        '      printf "CLIPBOARD html=%s\\nCLIPBOARD text=%s\\n---\\n" "$5" "$6" >> "' + str(log) + '"; echo ok; exit 0;;\n'
+        '    *) exit 9;;\n'
+        '  esac\n'
         'fi\n'
         'printf "%s\\n---\\n" "$2" >> "' + str(log) + '"\n' + deny)
-    (bin_ / "lsappinfo").write_text('#!/bin/bash\nif [ "$1" = front ]; then echo "ASN:0x0-0x1:"; '
-                                    'else echo "\\"CFBundleIdentifier\\"=\\"$(cat ' + str(front) + ')\\""; fi\n')
-    (bin_ / "open").write_text('#!/bin/bash\nprintf "open %s\\n---\\n" "$*" >> "' + str(log) + '"\n'
-                               + ('echo "$2" > "' + str(front) + '"\n' if focus_returns else ""))
+    (bin_ / "lsappinfo").write_text(
+        '#!/bin/bash\n'
+        'if [ -f "' + str(unknown) + '" ]; then\n'
+        '  [ "$1" = info ] && grep -q once "' + str(unknown) + '" && rm -f "' + str(unknown) + '"\n'
+        '  exit 0\n'
+        'fi\n'
+        'if [ "$1" = front ]; then echo "ASN:0x0-0x1:"; '
+        'else echo "\\"CFBundleIdentifier\\"=\\"$(cat ' + str(front) + ')\\""; fi\n')
+    (bin_ / "open").write_text('#!/bin/bash\nprintf "open %s\\n---\\n" "$*" >> "' + str(log) + '"\n' + restore)
     (bin_ / "pbcopy").write_text('#!/bin/bash\ncat > "' + str(tmp_path / "pbcopy.txt") + '"\n')
     for f in ("osascript", "lsappinfo", "open", "pbcopy"):
         (bin_ / f).chmod(0o755)
@@ -771,3 +793,49 @@ def test_clipboard_code_on_real_macos():
                            'ObjC.import("AppKit"); ObjC.unwrap($.NSPasteboard.generalPasteboard.stringForType($.NSPasteboardTypeHTML))'],
                           capture_output=True, text=True)
     assert back.stdout.strip() == html
+
+
+def _service(tmp_path, monkeypatch):
+    import threading
+    zot, lib = _lib(tmp_path, monkeypatch)
+    port = _free_port()
+    z.start_local_server(port, {"lib": lib, "refs": {}}, zot, threading.Event())
+    return f"http://127.0.0.1:{port}"
+
+
+def test_hotkey_front_app_unknown_at_start(tmp_path, monkeypatch):
+    """What the log showed from Shortcuts: the front app is unknown when the script
+    starts. Hiding Zotero brings Notion back, and the citation is pasted there."""
+    url = _service(tmp_path, monkeypatch)
+    cayw, _ = _fake_cayw("[@pascual2020]", tmp_path / "front.txt")
+    r, log = _run_script(tmp_path, cayw, url, front_unknown="start")
+    assert r.returncode == 0, r.stderr
+    steps = log.split("\n---\n")
+    assert "HIDE ZOTERO" in steps and "open -b" not in log
+    assert steps.index("HIDE ZOTERO") < next(i for i, x in enumerate(steps) if "keystroke" in x)
+    assert "pasted into notion.id" in (tmp_path / "cite.log").read_text(encoding="utf-8")
+
+
+def test_hotkey_front_app_never_known(tmp_path, monkeypatch):
+    url = _service(tmp_path, monkeypatch)
+    cayw, _ = _fake_cayw("[@pascual2020]")
+    r, log = _run_script(tmp_path, cayw, url, front_unknown="always")
+    assert r.returncode == 0, r.stderr
+    assert "HIDE ZOTERO" in log and 'keystroke "v"' in log        # Zotero out of the way, then paste
+    assert "pasting into whatever is in front" in (tmp_path / "cite.log").read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs macOS")
+def test_front_app_and_hide_code_on_real_macos():
+    """The script's front-app question and its hide-Zotero call both run cleanly
+    through the real osascript (Zotero isn't running there: hiding does nothing)."""
+    import re as _re, subprocess
+    from importlib.resources import files
+    sh = files("zotion").joinpath("zotion-cite.sh").read_text(encoding="utf-8")
+    snippets = _re.findall(r"-l JavaScript -e '(.*?)'", sh, _re.S)
+    front_js = next(j for j in snippets if "frontmostApplication" in j)
+    hide_js = next(j for j in snippets if "NSRunningApplication" in j)
+    r = subprocess.run(["osascript", "-l", "JavaScript", "-e", front_js], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    r = subprocess.run(["osascript", "-l", "JavaScript", "-e", hide_js], capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.strip() == "hidden", r.stderr
