@@ -76,7 +76,7 @@ command later whenever you need a paper's citekey.
 zotion install-service
 ```
 
-From then on, type `[@citekey]` in any connected Notion page. A few seconds
+From then on, type `[@citekey]` in any connected Notion page. A couple of seconds
 after you stop typing in that paragraph, it becomes a formatted citation and the
 References section at the bottom updates. The service starts by itself whenever
 you log in.
@@ -171,28 +171,31 @@ tail -f ~/Library/Logs/zotion.log      # see what it's doing
 ```
 
 Once it's running, type `[@key]` in any Notion page the integration is connected to.
-About 3–6 seconds after you stop typing in that paragraph, it turns into the
+About 2–3 seconds after you stop typing in that paragraph, it turns into the
 formatted citation and the References section updates. This works from any device,
 including the Notion app on your phone, as long as your Mac is on.
 
 - **Which pages:** by default, every page you've connected the integration to.
   To limit it, list page URLs under `watch_pages` in `zotion.toml`.
-- **How it stays fast:** pages you're editing are re-read every 3 seconds, and a
-  paragraph is formatted once its text has stayed the same for 3 seconds. A page
-  stays "active" for 15 minutes after its last change.
-- **The first citation on a page can take longer** (up to ~30 s): zotion learns a
-  page is being edited from Notion's search, which can lag. After that it's
+- **How it stays fast:** pages you're editing are re-read every second (nested
+  blocks in parallel), and a paragraph is formatted once its text has stayed the
+  same for 2 seconds. The References list is edited in place, so adding a paper
+  inserts one entry instead of rewriting the list. A page stays "active" for 15
+  minutes after its last change.
+- **The first citation on a page can take longer** (usually 5–20 s): zotion learns
+  a page is being edited from Notion's search, which can lag. After that it's
   seconds. Pages listed under `watch_pages` are always active, with no lag.
-- **Tuning:** `--quiet` (seconds without typing before formatting, default 3) and
-  `--fast` (seconds between re-reads, default 3). Give them to `install-service`,
+- **Tuning:** `--quiet` (seconds without typing before formatting, default 2) and
+  `--fast` (seconds between re-reads, default 1). Give them to `install-service`,
   for example `zotion install-service --quiet 5`. If zotion ever formats a
   paragraph while you're mid-sentence, raise `--quiet`.
 - **Typos in keys:** if a key isn't in your library, it's left as typed and you get
   a macOS notification.
 - **New papers:** items you add to Zotero can be cited about 30 seconds after
   Zotero has synced them to zotero.org.
-- **Cost:** roughly one Notion API call every 3 seconds per page you're actively
-  editing, within Notion's limit of about 3 per second. Idle pages cost nothing.
+- **Cost:** about one Notion API call per second for each page you're actively
+  editing (plus one per toggle or column on it). A built-in limiter keeps zotion
+  under Notion's limit of about 3 per second. Idle pages cost nothing.
 - **Run it from the conda env you'll keep:** the service uses whichever Python
   runs `install-service`, so run it with `conda activate zotion` first.
 - **Linux:** run `zotion watch` from a systemd user unit (`install-service` is macOS only).

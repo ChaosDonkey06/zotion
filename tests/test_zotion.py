@@ -376,3 +376,81 @@ def test_references_plain_option():
     assert blk[0]["type"] == "paragraph"
     blk = z.bibliography_blocks(items, lambda i: "https://x.org#zotero-" + i["key"], "bulleted")
     assert blk[0]["type"] == "bulleted_list_item"
+
+
+# ----------------------------------------------------------------- speed
+
+def _many(n):
+    out = []
+    for i in range(n):
+        out.append({"key": f"R{i:07d}", "version": 1, "data": {
+            "itemType": "journalArticle", "title": f"Paper {i}", "date": "2010",
+            "creators": [{"creatorType": "author", "firstName": "A", "lastName": f"Author{i:02d}"}],
+            "extra": f"Citation Key: a{i}"},
+            "citation": f"<span>(Author{i:02d}, 2010)</span>",
+            "bib": f'<div class="csl-entry">Author{i:02d}, A. (2010). Paper {i}.</div>'})
+    return out
+
+
+class Calls(FakeNotion):
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.log = []
+
+    def call(self, method, path, body=None, **params):
+        self.log.append(method)
+        return super().call(method, path, body, **params)
+
+
+def test_references_updated_in_place(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "ITEMS", _many(30))
+    cfg = z.Config(zotero_api_key="k", zotero_library_id="1", notion_token="t", cache_dir=tmp_path)
+    fn = Calls(cfg, {PAGE: [para(f"p{i}", f"T [@a{i}].") for i in range(0, 20, 2)]})   # a0,a2,…,a18
+    zot = FakeZotero(cfg)
+    lib = zot.library_index()
+    go = lambda: z.process_page(cfg, fn, zot, lib, {}, PAGE)
+    refs = lambda: [t.split(",")[0] for t in texts(fn)[texts(fn).index("References") + 1:]]
+    go()
+    assert refs() == [f"Author{i:02d}" for i in range(0, 20, 2)]
+
+    fn.log.clear()                            # one new citation in the middle of the list
+    fn.blocks[PAGE].insert(0, para("n1", "New [@a5]."))
+    go()
+    assert refs() == sorted([f"Author{i:02d}" for i in range(0, 20, 2)] + ["Author05"])
+    assert fn.log.count("DELETE") == 0
+    assert fn.log.count("PATCH") == 2         # format the sentence + insert one entry
+
+    fn.log.clear()                            # remove a citation: only that entry goes
+    fn.blocks[PAGE] = [b for b in fn.blocks[PAGE] if b["id"] != "p8"]
+    go()
+    assert "Author08" not in refs() and len(refs()) == 10
+    assert fn.log.count("DELETE") == 1 and fn.log.count("PATCH") == 0
+
+    fn.log.clear()                            # nothing changed: only reads
+    go()
+    assert set(fn.log) == {"GET"}
+
+
+def test_tree_fetch_keeps_document_order(tmp_path):
+    cfg = z.Config(zotero_api_key="k", zotero_library_id="1", notion_token="t", cache_dir=tmp_path)
+    tog = lambda i: {"id": i, "type": "toggle", "has_children": True,
+                     "toggle": {"rich_text": [{"type": "text", "text": {"content": i}, "plain_text": i}]}}
+    fn = FakeNotion(cfg, {PAGE: [para("a", "a"), tog("t1"), para("b", "b"), tog("t2")],
+                          "t1": [para("t1a", "t1a"), tog("t3")], "t3": [para("t3a", "t3a")],
+                          "t2": [para("t2a", "t2a")]})
+    got = z.fetch_tree(fn, PAGE)
+    assert [b["id"] for b in got] == ["a", "t1", "t1a", "t3", "t3a", "b", "t2", "t2a"]
+    assert {b["id"]: b["_parent"] for b in got}["t3a"] == "t3"
+
+
+def test_rate_limiter():
+    t = [0.0]
+    slept = []
+    rl = z.RateLimiter(rate=3, burst=2, clock=lambda: t[0], sleep=lambda s: (slept.append(s), t.__setitem__(0, t[0] + s)))
+    rl.wait(); rl.wait()                      # burst goes through
+    assert slept == []
+    rl.wait()                                 # then ~1/3 s per request
+    assert abs(slept[0] - 1 / 3) < 1e-9
+    t[0] += 10
+    rl.wait()                                 # refilled after idling
+    assert len(slept) == 1

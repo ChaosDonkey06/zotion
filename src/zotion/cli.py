@@ -503,19 +503,45 @@ def notion_id(ref: str) -> str:
     return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
 
 
+class RateLimiter:
+    """Token bucket: Notion allows ~3 requests/second on average, with short bursts."""
+
+    def __init__(self, rate: float = 3.0, burst: int = 8, clock=time.monotonic, sleep=time.sleep):
+        import threading
+        self.rate, self.burst, self.clock, self.sleep = rate, burst, clock, sleep
+        self.tokens, self.last = float(burst), clock()
+        self.lock = threading.Lock()
+
+    def wait(self):
+        with self.lock:
+            now = self.clock()
+            self.tokens = min(self.burst, self.tokens + (now - self.last) * self.rate)
+            self.last = now
+            if self.tokens < 1:
+                pause = (1 - self.tokens) / self.rate
+                self.sleep(pause)
+                self.last = self.clock()
+                self.tokens = 0.0
+            else:
+                self.tokens -= 1
+
+
 class Notion:
     def __init__(self, cfg: Config):
         if not cfg.notion_token:
             sys.exit("Missing notion_token")
+        self.limit = RateLimiter()
         self.s = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=8)
+        self.s.mount("https://", adapter)
         self.s.headers.update({"Authorization": f"Bearer {cfg.notion_token}",
                                "Notion-Version": NOTION_VERSION,
                                "Content-Type": "application/json"})
 
     def call(self, method: str, path: str, body: dict | None = None, **params) -> dict:
+        self.limit.wait()
         r = _request(self.s, method, "https://api.notion.com/v1" + path,
                      json=body if body is not None else None, params=params or None)
-        time.sleep(0.34)                      # stay under ~3 requests / second
         return r.json()
 
     def children(self, block_id: str) -> list[dict]:
@@ -647,6 +673,35 @@ def cmd_find(cfg: Config, args):
         print(f"@{citekey(it) or it['key']:<28} {strip_html(it.get('citation')):<30} {(it['data'].get('title') or '')[:70]}")
 
 
+_POOL = None
+
+
+def fetch_tree(notion: "Notion", page: str) -> list[dict]:
+    """Every block on the page in document order, each with b["_parent"].
+    Nested children (toggles, columns, callouts…) are fetched in parallel, level by level."""
+    global _POOL
+    from concurrent.futures import ThreadPoolExecutor
+    if _POOL is None:
+        _POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="zotion")
+    kids = {page: notion.children(page)}
+    level = [page]
+    while level:
+        nxt = [b["id"] for pid in level for b in kids[pid]
+               if b.get("has_children") and b["type"] not in ("child_page", "child_database", "synced_block")]
+        for bid, res in zip(nxt, _POOL.map(notion.children, nxt)):
+            kids[bid] = res
+        level = nxt
+    out = []
+
+    def dfs(pid):
+        for b in kids.get(pid, []):
+            b["_parent"] = pid
+            out.append(b)
+            dfs(b["id"])
+    dfs(page)
+    return out
+
+
 def _walk(notion: Notion, block_id: str, children: list[dict] | None = None):
     for b in children if children is not None else notion.children(block_id):
         b["_parent"] = block_id
@@ -715,10 +770,10 @@ def process_page(cfg: Config, notion: "Notion", zot: "Zotero", lib: Library, ref
     res = PageResult()
     cited: list[str] = []
     heading = cfg.references_heading.strip().lower()
-    top = notion.children(page)
+    blocks = fetch_tree(notion, page)
+    top = [b for b in blocks if b["_parent"] == page]
     skip = {b["id"] for b in references_section(top, heading)[1]}
     now = now if now is not None else time.time()
-    blocks = list(_walk(notion, page, top))
 
     # pick lists already on the page: {(source block, search text): {"ids": [...], "item": chosen}}
     groups: dict[tuple[str, str], dict] = {}
@@ -789,7 +844,8 @@ def process_page(cfg: Config, notion: "Notion", zot: "Zotero", lib: Library, ref
     res.references = len(order)
     if bibliography and not dry_run:
         res.bibliography_changed = write_bibliography(
-            notion, page, [lib.by_key[k] for k in order], cfg, link_for, quiet=settle is not None or ready is not None)
+            notion, page, [lib.by_key[k] for k in order], cfg, link_for,
+            quiet=settle is not None or ready is not None, top=top)
     return res
 
 
@@ -870,16 +926,31 @@ def cmd_watch(cfg: Config, args):
     stable: dict[tuple, tuple] = {}           # (page, block) -> (text signature, unchanged since)
     told: set[tuple[str, str]] = set()
     since = time.time() - args.lookback * 60
-    last_discover = last_lib = 0.0
-    lib, ref_pages = None, {}
+    last_discover = 0.0
+
+    # The Zotero library and the references database are refreshed in a background
+    # thread, so checking pages never waits on them.
+    import threading
+    shared = {"lib": zot.library_index(), "refs": notion.reference_pages(cfg.notion_database_id)}
+    stop = threading.Event()
+
+    def refresher():
+        last_refs = time.time()
+        while not stop.wait(20):
+            try:
+                shared["lib"] = zot.library_index()
+                if time.time() - last_refs > 120:
+                    shared["refs"] = notion.reference_pages(cfg.notion_database_id)
+                    last_refs = time.time()
+            except (requests.RequestException, SystemExit) as e:
+                log(f"library refresh failed (will retry): {e}")
+    threading.Thread(target=refresher, daemon=True, name="zotion-refresh").start()
 
     while True:
+        started = time.time()
+        lib, ref_pages = shared["lib"], shared["refs"]
         try:
             now = time.time()
-            if lib is None or now - last_lib > 30:
-                lib = zot.library_index()
-                ref_pages = notion.reference_pages(cfg.notion_database_id)
-                last_lib = now
             if now - last_discover >= interval:
                 check_from, since = since - 120, now     # overlap: Notion times are per-minute
                 for pid, edited, title in changed_pages(notion, cfg, check_from):
@@ -934,11 +1005,14 @@ def cmd_watch(cfg: Config, args):
         except (requests.RequestException, SystemExit) as e:
             log(f"error (will retry): {e}")
         except KeyboardInterrupt:
+            stop.set()
             log("stopped")
             return
         try:
-            time.sleep(fast)
+            # check again `fast` seconds after the last check started (no extra wait if it was slow)
+            time.sleep(max(0.05, fast - (time.time() - started)))
         except KeyboardInterrupt:
+            stop.set()
             log("stopped")
             return
 
@@ -1020,29 +1094,57 @@ def _signature(block: dict) -> tuple:
 
 
 def write_bibliography(notion: Notion, page: str, items: list[dict], cfg: Config, link_for,
-                       quiet: bool = False) -> bool:
-    """Returns True if the page was changed."""
+                       quiet: bool = False, top: list[dict] | None = None) -> bool:
+    """Bring the References section up to date with as few API calls as possible:
+    entries that are already right stay, changed ones are edited in place, new ones
+    are inserted where they belong. Returns True if the page was changed."""
+    from difflib import SequenceMatcher
     say = (lambda *_: None) if quiet else print
-    h, old = references_section(notion.children(page), cfg.references_heading.strip().lower())
+    if top is None:
+        top = notion.children(page)
+    h, old = references_section(top, cfg.references_heading.strip().lower())
     blocks = bibliography_blocks(items, link_for, cfg.references_list)
+    n = len(blocks)
     if h is None:
         if not blocks:
             return False
         notion.call("PATCH", f"/blocks/{page}/children", {"children": [
             {"object": "block", "type": "heading_2", "heading_2": {"rich_text": rt(cfg.references_heading)}},
             *blocks]})
-        say(f"Added a {cfg.references_heading} section with {len(blocks)} entr{'y' if len(blocks)==1 else 'ies'}.")
+        say(f"Added a {cfg.references_heading} section with {n} entr{'y' if n == 1 else 'ies'}.")
         return True
-    if [_signature(b) for b in old] == [_signature(b) for b in blocks]:
+    a_sig, b_sig = [_signature(x) for x in old], [_signature(x) for x in blocks]
+    if a_sig == b_sig:
         say(f"{cfg.references_heading} already up to date.")
         return False                          # untouched, so the watcher doesn't wake itself up
-    for b in old:
-        notion.call("DELETE", f"/blocks/{b['id']}")
-    for i in range(0, len(blocks), 100):
-        after = h["id"] if i == 0 else last
-        r = notion.call("PATCH", f"/blocks/{page}/children", {"children": blocks[i:i + 100], "after": after})
-        last = r["results"][-1]["id"]
-    say(f"Rebuilt {cfg.references_heading} with {len(blocks)} entr{'y' if len(blocks)==1 else 'ies'}.")
+
+    prev = h["id"]                            # new blocks go right after this one
+
+    def insert(new_blocks):
+        nonlocal prev
+        for i in range(0, len(new_blocks), 100):
+            r = notion.call("PATCH", f"/blocks/{page}/children",
+                            {"children": new_blocks[i:i + 100], "after": prev})
+            prev = r["results"][-1]["id"]
+
+    for op, i1, i2, j1, j2 in SequenceMatcher(None, a_sig, b_sig, autojunk=False).get_opcodes():
+        if op == "equal":
+            prev = old[i2 - 1]["id"]
+            continue
+        pairs = list(zip(range(i1, i2), range(j1, j2))) if op == "replace" else []
+        for i, j in pairs:
+            if old[i]["type"] == blocks[j]["type"]:       # same kind of block: edit its text
+                t = old[i]["type"]
+                notion.call("PATCH", f"/blocks/{old[i]['id']}", {t: {"rich_text": blocks[j][t]["rich_text"]}})
+                prev = old[i]["id"]
+            else:
+                notion.call("DELETE", f"/blocks/{old[i]['id']}")
+                insert([blocks[j]])
+        for i in range(i1 + len(pairs), i2):
+            notion.call("DELETE", f"/blocks/{old[i]['id']}")
+        if j1 + len(pairs) < j2:
+            insert(blocks[j1 + len(pairs):j2])
+    say(f"Updated {cfg.references_heading}: {n} entr{'y' if n == 1 else 'ies'}.")
     return True
 
 
@@ -1073,19 +1175,19 @@ def main(argv=None):
     s.set_defaults(fn=cmd_cite)
 
     s = sub.add_parser("watch", help="keep running and format citations as you write")
-    s.add_argument("--fast", type=float, default=3, help="seconds between re-reads of pages you're editing (default 3)")
-    s.add_argument("--quiet", type=float, default=3,
-                   help="format a paragraph once its text has been unchanged this long (default 3 s)")
-    s.add_argument("--interval", type=float, default=15, help="seconds between looks for newly edited pages (default 15)")
+    s.add_argument("--fast", type=float, default=1, help="seconds between re-reads of pages you're editing (default 1)")
+    s.add_argument("--quiet", type=float, default=2,
+                   help="format a paragraph once its text has been unchanged this long (default 2 s)")
+    s.add_argument("--interval", type=float, default=5, help="seconds between looks for newly edited pages (default 5)")
     s.add_argument("--hot-minutes", type=float, default=15,
                    help="keep re-reading a page this many minutes after its last change (default 15)")
     s.add_argument("--lookback", type=float, default=60, help="on start, also check pages edited in the last N minutes")
     s.set_defaults(fn=cmd_watch)
 
     s = sub.add_parser("install-service", help="macOS: run `watch` in the background, starting at login")
-    s.add_argument("--interval", type=float, default=15)
-    s.add_argument("--fast", type=float, default=3)
-    s.add_argument("--quiet", type=float, default=3)
+    s.add_argument("--interval", type=float, default=5)
+    s.add_argument("--fast", type=float, default=1)
+    s.add_argument("--quiet", type=float, default=2)
     s.set_defaults(fn=cmd_install_service)
 
     s = sub.add_parser("uninstall-service", help="macOS: stop and remove the background service")
