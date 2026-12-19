@@ -15,6 +15,8 @@ Citation syntax inside a Notion page (pandoc-style):
   [see @smith2020]             -> (see Smith, 2020)
   [-@smith2020]                -> (2020)           author suppressed
   @smith2020                   -> Smith (2020)     narrative (bare, must resolve)
+  [?pascual dengue]            -> search your library; one match is cited,
+                                  several give a checklist to tick in the page
 
 A citekey is the Better BibTeX key, Zotero 7's Citation Key field, a
 "Citation Key:" line in Extra, or the 8-character Zotero item key.
@@ -176,6 +178,13 @@ class Zotero:
 
 # --------------------------------------------------------------------------- items
 
+def _fold(s: str) -> str:
+    import unicodedata
+    s = unicodedata.normalize("NFKD", s or "")
+    s = "".join(c for c in s if not unicodedata.combining(c)).lower()
+    return re.sub(r"[^\w]+", " ", s).strip()
+
+
 def citekey(item: dict) -> str | None:
     d = item["data"]
     if d.get("citationKey"):
@@ -196,6 +205,30 @@ class Library:
 
     def resolve(self, key: str) -> dict | None:
         return self.by_key.get(key) or self.by_cite.get(key) or self.by_cite.get(key.lower())
+
+    def search(self, query: str) -> list[dict]:
+        """Every word must appear in the authors, title, year, citekey, publication
+        or tags (case and accents ignored). Newest first."""
+        words = _fold(query).split()
+        if not words:
+            return []
+        exact = self.resolve(query.strip().lstrip("@"))
+        if exact and len(words) == 1:
+            return [exact]
+        hits = []
+        for it in self.by_key.values():
+            if "_hay" not in it:
+                d = it["data"]
+                names = " ".join(c.get("lastName") or c.get("name", "") for c in d.get("creators", []))
+                it["_hay"] = _fold(" ".join([names, d.get("title", ""), str(year(it) or ""),
+                                             citekey(it) or "", it["key"],
+                                             d.get("publicationTitle", ""), d.get("shortTitle", ""),
+                                             " ".join(t["tag"] for t in d.get("tags", []))]))
+            hay = it["_hay"]
+            if all((w in hay.split()) if w.isdigit() else (w in hay) for w in words):
+                hits.append(it)
+        hits.sort(key=lambda i: (-(year(i) or 0), i["data"].get("title", "")))
+        return hits
 
 
 def strip_html(s: str | None) -> str:
@@ -300,6 +333,7 @@ def plain(rich: list[dict]) -> str:
 CITE_KEY = r"[A-Za-z0-9_][A-Za-z0-9_:.\-/]*[A-Za-z0-9_]|[A-Za-z0-9_]"
 BRACKET = re.compile(r"\[([^\[\]]*-?@(?:" + CITE_KEY + r")[^\[\]]*)\]")
 BARE = re.compile(r"(?<![\w@\[\-])@(" + CITE_KEY + r")")
+SEARCH = re.compile(r"\[\?\s*([^\[\]]+?)\s*\]")
 PART = re.compile(r"^\s*(?P<prefix>.*?)\s*(?P<sup>-)?@(?P<key>" + CITE_KEY + r")\s*(?:,\s*(?P<loc>.*?))?\s*$")
 
 
@@ -361,9 +395,22 @@ def cite_link(item: dict, notion_pages: dict[str, str], zot: Zotero) -> str:
     return f"{base}#zotero-{key}"
 
 
-def rewrite_rich_text(rich: list[dict], lib: Library, link_for) -> tuple[list[dict], list[str], list[str], bool]:
+def split_search(raw: str) -> tuple[str, str | None]:
+    """'pascual dengue, p. 4' -> ('pascual dengue', 'p. 4')."""
+    if "," in raw:
+        q, loc = raw.split(",", 1)
+        return q.strip(), loc.strip() or None
+    return raw.strip(), None
+
+
+def rewrite_rich_text(rich: list[dict], lib: Library, link_for, picked: dict | None = None,
+                      searches: dict | None = None) -> tuple[list[dict], list[str], list[str], bool]:
     """Replace citation placeholders inside text segments.
+    picked: {search text: item} chosen from a pick list.
+    searches: filled with {search text: matches} for [?…] that didn't resolve to one paper.
     Returns (new_rich_text, cited_keys_in_order, unresolved_keys, changed)."""
+    picked = picked or {}
+    searches = searches if searches is not None else {}
     new, cited, unresolved, changed = [], [], [], False
     for seg in rich:
         href = (seg.get("text") or {}).get("link") or {}
@@ -384,6 +431,17 @@ def rewrite_rich_text(rich: list[dict], lib: Library, link_for) -> tuple[list[di
             unresolved += missing
             if parts and not missing:
                 events.append((bm.start(), bm.end(), format_parenthetical(parts), [p[2] for p in parts]))
+        for sm in SEARCH.finditer(text):
+            raw = sm.group(1)
+            q, loc = split_search(raw)
+            item = picked.get(raw)
+            if item is None:
+                matches = lib.search(q)
+                if len(matches) != 1:
+                    searches[raw] = matches
+                    continue
+                item = matches[0]
+            events.append((sm.start(), sm.end(), format_parenthetical([("", False, item, loc)]), [item]))
         taken = [(s, e) for s, e, *_ in events]
         for nm in BARE.finditer(text):
             if any(s <= nm.start() < e for s, e in taken):
@@ -590,6 +648,7 @@ def cmd_find(cfg: Config, args):
 
 def _walk(notion: Notion, block_id: str, children: list[dict] | None = None):
     for b in children if children is not None else notion.children(block_id):
+        b["_parent"] = block_id
         yield b
         if b.get("has_children") and b["type"] not in ("child_page", "child_database", "synced_block"):
             yield from _walk(notion, b["id"])
@@ -601,6 +660,8 @@ class PageResult:
     pending: int = 0                 # blocks with citations left alone because they were just edited
     references: int = 0
     unresolved: set = field(default_factory=set)
+    no_match: set = field(default_factory=set)       # [?…] searches that matched nothing
+    choices: list = field(default_factory=list)      # (search, n matches) pick lists created
     bibliography_changed: bool = False
 
 
@@ -609,10 +670,44 @@ def _parse_time(s: str) -> float:
     return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
 
 
+PICK_MARK = re.compile(r"#zotion-pick:([0-9a-z]+):([A-Z0-9]{8}|MORE):(.*)$")
+MAX_CHOICES = 8
+
+
+def _pick_marker(block: dict) -> tuple[str, str, str] | None:
+    """(source block id, item key or MORE, search text) for a pick-list entry."""
+    if block["type"] != "to_do":
+        return None
+    from urllib.parse import unquote
+    for seg in block["to_do"].get("rich_text", []):
+        url = (((seg.get("text") or {}).get("link")) or {}).get("url", "")
+        m = PICK_MARK.search(url)
+        if m:
+            return m.group(1), m.group(2), unquote(m.group(3))
+    return None
+
+
+def pick_list_blocks(src_id: str, raw: str, matches: list[dict], zot: "Zotero") -> list[dict]:
+    from urllib.parse import quote
+    src = src_id.replace("-", "")
+    mark = lambda key: f"#zotion-pick:{src}:{key}:{quote(raw, safe='')}"
+    out = []
+    for it in matches[:MAX_CHOICES]:
+        d = it["data"]
+        pub = d.get("publicationTitle") or d.get("bookTitle") or ""
+        label = f"{strip_html(it.get('citation'))} {d.get('title') or '(untitled)'}" + (f". {pub}" if pub else "")
+        out.append(rt(label[:1900], link=f"{zot.web}/{it['key']}{mark(it['key'])}"))
+    if len(matches) > MAX_CHOICES:
+        out.append(rt(f"…and {len(matches) - MAX_CHOICES} more for “{raw}”. Add a word or the year to narrow it.",
+                      link=f"https://www.zotero.org/{mark('MORE')}"))
+    out[0] = rt(f"Which paper for [?{raw}]? Tick one: ", italic=True) + out[0]
+    return [{"object": "block", "type": "to_do", "to_do": {"rich_text": r, "checked": False}} for r in out]
+
+
 def process_page(cfg: Config, notion: "Notion", zot: "Zotero", lib: Library, ref_pages: dict,
                  page: str, dry_run=False, bibliography=True, settle: float | None = None,
                  now: float | None = None) -> PageResult:
-    """Format citations on one page and refresh its References section.
+    """Format citations on one page, handle [?search] pick lists, and refresh References.
     settle: leave blocks alone if edited less than this many seconds ago
     (Notion timestamps are rounded down to the minute, so 60 s is added)."""
     link_for = lambda item: cite_link(item, ref_pages, zot)
@@ -622,26 +717,64 @@ def process_page(cfg: Config, notion: "Notion", zot: "Zotero", lib: Library, ref
     top = notion.children(page)
     skip = {b["id"] for b in references_section(top, heading)[1]}
     now = now if now is not None else time.time()
-    for b in _walk(notion, page, top):
+    blocks = list(_walk(notion, page, top))
+
+    # pick lists already on the page: {(source block, search text): {"ids": [...], "item": chosen}}
+    groups: dict[tuple[str, str], dict] = {}
+    for b in blocks:
+        mk = _pick_marker(b)
+        if mk:
+            g = groups.setdefault((mk[0], mk[2]), {"ids": [], "item": None})
+            g["ids"].append(b["id"])
+            if b["to_do"].get("checked") and mk[1] != "MORE" and mk[1] in lib.by_key:
+                g["item"] = lib.by_key[mk[1]]
+    pick_ids = {i for g in groups.values() for i in g["ids"]}
+    keep_groups: set = set()
+
+    for b in blocks:
         t = b["type"]
-        if t not in RICH_TEXT_BLOCKS or b["id"] in skip:
+        if t not in RICH_TEXT_BLOCKS or b["id"] in skip or b["id"] in pick_ids:
             continue
         rich = b[t].get("rich_text", [])
         if t in HEADINGS and plain(rich).strip().lower() == heading:
             continue
-        new, keys, missing, changed = rewrite_rich_text(rich, lib, link_for)
+        src = b["id"].replace("-", "")
+        picked = {raw: g["item"] for (s_, raw), g in groups.items() if s_ == src and g["item"]}
+        searches: dict = {}
+        new, keys, missing, changed = rewrite_rich_text(rich, lib, link_for, picked, searches)
         cited += keys
         res.unresolved |= set(missing)
-        if not changed:
+        fresh = settle is not None and bool(b.get("last_edited_time")) and \
+            now - _parse_time(b["last_edited_time"]) < settle + 60
+        if fresh:
+            # you may still be typing here: change nothing, keep its pick lists
+            keep_groups |= {k for k in groups if k[0] == src}
+            res.pending += bool(changed or searches)
             continue
-        if settle is not None and b.get("last_edited_time") and \
-                now - _parse_time(b["last_edited_time"]) < settle + 60:
-            res.pending += 1                  # you may still be typing here
+        if changed:
+            if dry_run:
+                print(f"  would edit: {plain(rich)[:80]!r} -> {plain(new)[:80]!r}")
+            else:
+                notion.call("PATCH", f"/blocks/{b['id']}", {t: {"rich_text": new}})
+            res.edits += 1
+        for raw, matches in searches.items():
+            if (src, raw) in groups:
+                keep_groups.add((src, raw))   # list already shown, waiting for your tick
+            elif not matches:
+                res.no_match.add(raw)
+            elif dry_run:
+                print(f"  would list {len(matches)} matches for [?{raw}]")
+            else:
+                notion.call("PATCH", f"/blocks/{b['_parent']}/children",
+                            {"children": pick_list_blocks(b["id"], raw, matches, zot), "after": b["id"]})
+                res.choices.append((raw, len(matches)))
+
+    # lists whose citation was picked, or whose [?…] you edited away, are removed
+    for k, g in groups.items():
+        if k in keep_groups or dry_run:
             continue
-        if dry_run:
-            print(f"  would edit: {plain(rich)[:80]!r} -> {plain(new)[:80]!r}")
-        else:
-            notion.call("PATCH", f"/blocks/{b['id']}", {t: {"rich_text": new}})
+        for i in g["ids"]:
+            notion.call("DELETE", f"/blocks/{i}")
         res.edits += 1
 
     order = list(dict.fromkeys(k for k in cited if k in lib.by_key))
@@ -662,6 +795,10 @@ def cmd_cite(cfg: Config, args):
     print(f"{r.edits} block(s) {'to edit' if args.dry_run else 'edited'}, {r.references} distinct reference(s).")
     if r.unresolved:
         print("Not found in Zotero (left as typed): " + ", ".join(sorted(r.unresolved)))
+    for raw, n in r.choices:
+        print(f"[?{raw}]: {n} matches, listed under the sentence. Tick one and run cite again.")
+    if r.no_match:
+        print("No paper matches: " + ", ".join(f"[?{q}]" for q in sorted(r.no_match)))
 
 
 # --------------------------------------------------------------------------- live watcher
@@ -748,6 +885,13 @@ def cmd_watch(cfg: Config, args):
                 if r.edits or r.bibliography_changed:
                     log(f"{title or pid}: {r.edits} citation block(s) formatted, "
                         f"{r.references} reference(s){', bibliography updated' if r.bibliography_changed else ''}")
+                for raw, n in r.choices:
+                    log(f"{title or pid}: [?{raw}] matches {n} papers, pick list added")
+                for raw in r.no_match:
+                    if (pid, "?" + raw) not in told:
+                        told.add((pid, "?" + raw))
+                        log(f"{title or pid}: no paper matches [?{raw}]")
+                        notify("zotion", f"No paper in your Zotero library matches “{raw}”")
                 for key in r.unresolved:
                     if (pid, key) not in told:
                         told.add((pid, key))

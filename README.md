@@ -107,6 +107,24 @@ creates one; paste the printed id into `notion_database_id` and run `zotion sync
 | `[see @smith2020]` | (see Smith, 2020) |
 | `[-@smith2020]` | (2020) |
 | `@smith2020` | Smith (2020) |
+| `[?pascual dengue]` | searches your library: (Pascual & Cascante Vega, 2020) |
+| `[?pascual 2018, p. 3]` | (Pascual, 2018, p. 3) |
+
+### Don't know the key? Search with `[?words]`
+
+Type a few words instead of a key: an author, a title word, the year.
+
+- **One paper matches:** it becomes the citation, exactly like `[@key]`.
+- **Several match:** a checklist appears right under your sentence, newest
+  first. Tick the right paper and on the next run it replaces `[?words]` and the
+  list disappears. To narrow it instead, edit the words (add the year, say).
+  The old list goes away by itself.
+- **Nothing matches:** the text stays as typed, and live mode sends a Mac
+  notification.
+
+Words are matched against authors, title, year, citekey, journal and tags,
+ignoring case and accents (`nino` finds "Niño"). A number must match the year
+exactly. A locator goes after a comma: `[?pascual cholera, p. 3]`.
 
 **Citekeys** can be any of: the Better BibTeX key, Zotero 7's *Citation Key*
 field, a `Citation Key: …` line in *Extra*, or the 8-character Zotero item key.

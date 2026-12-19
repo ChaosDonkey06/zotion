@@ -1,5 +1,6 @@
 """Offline tests: fake Zotero + fake Notion, run the real commands end to end."""
 import copy
+import sys
 import itertools
 import types
 from pathlib import Path
@@ -234,3 +235,89 @@ def test_watch_loop_one_cycle(tmp_path, monkeypatch):
     assert t[0] == "Cite [@pascual2020; @nobody2000] and (Anderson, 1991)."
     assert t[1] == "References" and len(t) == 3            # only the formatted citation is listed
     assert notes and "nobody2000" in notes[0]
+
+
+# ----------------------------------------------------------------- [?search] citations
+
+EXTRA = {"key": "CCCC3333", "version": 9, "data": {
+    "itemType": "journalArticle", "title": "Cholera dynamics and El Niño",
+    "creators": [{"creatorType": "author", "firstName": "Mercedes", "lastName": "Pascual"}],
+    "date": "2018", "publicationTitle": "Science"},
+    "citation": "<span>(Pascual, 2018)</span>",
+    "bib": '<div class="csl-entry">Pascual, M. (2018). Cholera dynamics and El Niño. <i>Science</i>.</div>'}
+
+
+def _search_env(tmp_path, monkeypatch, blocks):
+    monkeypatch.setattr(sys.modules[__name__], "ITEMS", ITEMS + [EXTRA])
+    cfg = z.Config(zotero_api_key="k", zotero_library_id="1", notion_token="t", cache_dir=tmp_path)
+    fn = CountingNotion(cfg, blocks, [])
+    zot = FakeZotero(cfg)
+    lib = zot.library_index()
+    go = lambda **kw: z.process_page(cfg, fn, zot, lib, {}, PAGE, **kw)
+    return fn, go
+
+
+def test_search_single_and_none(tmp_path, monkeypatch):
+    fn, go = _search_env(tmp_path, monkeypatch, {PAGE: [
+        para("b1", "Classic [?anderson] and [?pascual dengue, p. 3]. Odd [?zebra stripes]."),
+    ]})
+    r = go()
+    assert texts(fn)[0] == "Classic (Anderson, 1991) and (Pascual & Cascante Vega, 2020, p. 3). Odd [?zebra stripes]."
+    assert r.no_match == {"zebra stripes"} and not r.choices
+    assert texts(fn)[1] == "References" and len(texts(fn)) == 4
+
+
+def test_search_accents_and_year(tmp_path, monkeypatch):
+    fn, go = _search_env(tmp_path, monkeypatch, {PAGE: [para("b1", "[?pascual nino] and [?pascual 2020]")]})
+    go(bibliography=False)
+    assert texts(fn)[0] == "(Pascual, 2018) and (Pascual & Cascante Vega, 2020)"
+
+
+def test_search_pick_list(tmp_path, monkeypatch):
+    fn, go = _search_env(tmp_path, monkeypatch, {PAGE: [
+        para("b1", "ENSO matters [?pascual]."),
+        para("b2", "Next paragraph."),
+    ]})
+    r = go()
+    t = texts(fn)
+    assert r.choices == [("pascual", 2)]
+    assert t[0] == "ENSO matters [?pascual]."                     # left as typed
+    assert t[1].startswith("Which paper for [?pascual]? Tick one: (Pascual & Cascante Vega, 2020)")  # newest first
+    assert t[2].startswith("(Pascual, 2018) Cholera dynamics")
+    assert t[3] == "Next paragraph."
+    assert [b["type"] for b in fn.blocks[PAGE][1:3]] == ["to_do", "to_do"]
+    assert "References" not in t                                  # nothing cited yet
+
+    before = fn.writes
+    r = go()                                                      # waiting: no duplicate list, no writes
+    assert len(texts(fn)) == 4 and fn.writes == before and not r.choices
+
+    fn.blocks[PAGE][2]["to_do"]["checked"] = True                 # you tick the 2018 paper
+    go()
+    t = texts(fn)
+    assert t[0] == "ENSO matters (Pascual, 2018)."
+    assert t[1] == "Next paragraph."                              # list removed
+    assert t[2] == "References" and t[3].startswith("Pascual, M. (2018)")
+    link = fn.blocks[PAGE][0]["paragraph"]["rich_text"][1]["text"]["link"]["url"]
+    assert link.endswith("#zotero-CCCC3333")
+
+
+def test_search_list_removed_when_you_edit_query(tmp_path, monkeypatch):
+    fn, go = _search_env(tmp_path, monkeypatch, {PAGE: [para("b1", "See [?pascual].")]})
+    go()
+    assert len(texts(fn)) == 3
+    fn.blocks[PAGE][0] = para("b1", "See [?pascual cholera].")   # you narrow the search yourself
+    go()
+    assert texts(fn)[:2] == ["See (Pascual, 2018).", "References"]
+    assert not any(b["type"] == "to_do" for b in fn.blocks[PAGE])
+
+
+def test_search_waits_while_typing(tmp_path, monkeypatch):
+    now = 1_800_000_000.0
+    b = para("b1", "Typing [?pascual]")
+    b["last_edited_time"] = stamp(now - 5)
+    fn, go = _search_env(tmp_path, monkeypatch, {PAGE: [b]})
+    r = go(settle=10, now=now)
+    assert r.pending == 1 and not r.choices and texts(fn) == ["Typing [?pascual]"]
+    r = go(settle=10, now=now + 90)
+    assert r.choices == [("pascual", 2)]
