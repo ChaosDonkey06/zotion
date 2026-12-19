@@ -1214,8 +1214,9 @@ Give it a keyboard shortcut (one time, about a minute):
   2. Search the actions for "Run Shell Script" and add it. Replace its text with:
          "{path}"
   3. Click the (i) Details button, then "Add Keyboard Shortcut", and press e.g. Control-Option-C.
-  4. The first time you use it, macOS asks to let Shortcuts control your computer
-     (to paste). Allow it in System Settings → Privacy & Security → Accessibility.
+  4. Let it paste for you: System Settings → Privacy & Security → Accessibility → +,
+     press Cmd-Shift-G, type /usr/bin/osascript, Open, and switch it on.
+     (Without this, the citation is copied and you press Cmd-V yourself.)
 
 Then, in Notion: put the cursor where the citation goes, press the shortcut, type a
 few words in Zotero's search bar, press Enter. The citation appears right away.

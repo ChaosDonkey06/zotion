@@ -42,6 +42,9 @@ fi
 
 back
 sleep 0.15
-"$OSASCRIPT" -e 'tell application "System Events" to keystroke "v" using command down' >/dev/null
+if ! "$OSASCRIPT" -e 'tell application "System Events" to keystroke "v" using command down' >/dev/null 2>&1; then
+  # macOS hasn't allowed this script to press keys: the citation is on the clipboard anyway
+  say "Citation copied: press Command-V. To paste automatically, allow osascript in System Settings > Privacy & Security > Accessibility."
+fi
 curl -s -m 1 "$ZOTION/poke" >/dev/null 2>&1 &
 exit 0

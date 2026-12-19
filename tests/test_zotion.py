@@ -625,7 +625,7 @@ def _fake_cayw(picked):
     return f"http://127.0.0.1:{port}/better-bibtex/cayw", calls
 
 
-def _run_script(tmp_path, cayw, zotion_url):
+def _run_script(tmp_path, cayw, zotion_url, keystrokes_allowed=True):
     import subprocess, os
     from importlib.resources import files
     script = tmp_path / "zotion-cite"
@@ -635,8 +635,10 @@ def _run_script(tmp_path, cayw, zotion_url):
     bin_.mkdir(exist_ok=True)
     log = tmp_path / "osa.log"
     # stand-ins for the macOS tools: they record what they were asked to do
+    deny = "" if keystrokes_allowed else (
+        'case "$2" in *keystroke*) echo "execution error: osascript is not allowed to send keystrokes. (1002)" >&2; exit 1;; esac\n')
     (bin_ / "osascript").write_text('#!/bin/bash\nprintf "%s\\n---\\n" "$2" >> "' + str(log) + '"\n'
-                                    'case "$2" in *frontmost*) echo notion.id;; esac\n')
+                                    'case "$2" in *frontmost*) echo notion.id;; esac\n' + deny)
     (bin_ / "pbcopy").write_text('#!/bin/bash\ncat > "' + str(tmp_path / "pbcopy.txt") + '"\n')
     for f in ("osascript", "pbcopy"):
         (bin_ / f).chmod(0o755)
@@ -684,3 +686,15 @@ def test_install_cite_script(tmp_path, monkeypatch):
     monkeypatch.setattr(z, "CITE_SCRIPT", tmp_path / "bin" / "zotion-cite")
     p = z.install_cite_script()
     assert p.exists() and p.stat().st_mode & 0o111 and p.read_text(encoding="utf-8").startswith("#!/bin/bash")
+
+
+def test_hotkey_script_without_keystroke_permission(tmp_path, monkeypatch):
+    import threading
+    zot, lib = _lib(tmp_path, monkeypatch)
+    port, poke = _free_port(), threading.Event()
+    z.start_local_server(port, {"lib": lib, "refs": {}}, zot, poke)
+    cayw, _ = _fake_cayw("[@pascual2020]")
+    r, log = _run_script(tmp_path, cayw, f"http://127.0.0.1:{port}", keystrokes_allowed=False)
+    assert r.returncode == 0 and "not allowed" not in r.stderr        # no scary error
+    assert "set the clipboard to" in log                              # citation is on the clipboard
+    assert "Citation copied: press Command-V" in log                  # and you're told what to do
