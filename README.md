@@ -7,13 +7,13 @@ in-text citations plus a sorted References list, the way the Zotero Word plugin
 works. It can also mirror your library into a Notion database.
 
 ```
-Dengue tracks ENSO [@pascual2020; @anderson1991, p. 4].
+Climate influences health [@pascual2020; @shaman2022, p. 4]. (texting)
         ↓  zotion cite <page-url>
-Dengue tracks ENSO (Pascual & Cascante Vega, 2020; Anderson, 1991, p. 4).
+Climate influences health (Pascual & King, 2020; Shaman & Pei, 2022, p. 4). (rendered text)
 
 ## References
-Anderson, R. (1991). Ecology. …
-Pascual, M., & Cascante Vega, J. (2020). Climate drivers of dengue. PNAS. https://doi.org/…
+Pascual, R. (2020). Theoretical Ecology. …
+Shanan, J., &  Pei, S. (2022). Climate drivers of health. Epidemiology. https://doi.org/…
 ```
 
 ## Install (step by step, macOS)
@@ -91,7 +91,7 @@ creates one; paste the printed id into `notion_database_id` and run `zotion sync
 
 | Command | What it does |
 |---|---|
-| `zotion find pascual dengue` | Search your library (instantly, from a local copy) and print the `@citekey` to type |
+| `zotion find WHO Dengue` | Search your library (instantly, from a local copy) and print the `@citekey` to type |
 | `zotion cite <page url>` | Format every citation on the page and rebuild **References** |
 | `zotion cite <page url> --dry-run` | Preview the changes without writing anything |
 | `zotion sync --collection "Thesis"` | Upsert a collection (or the whole library) into the database |
@@ -101,13 +101,13 @@ creates one; paste the printed id into `notion_database_id` and run `zotion sync
 
 | You type | You get (APA) |
 |---|---|
-| `[@smith2020]` | (Smith, 2020) |
-| `[@smith2020; @doe2021]` | (Smith, 2020; Doe, 2021) |
-| `[@smith2020, p. 12]` | (Smith, 2020, p. 12) |
-| `[see @smith2020]` | (see Smith, 2020) |
-| `[-@smith2020]` | (2020) |
-| `@smith2020` | Smith (2020) |
-| `[?pascual dengue]` | searches your library: (Pascual & Cascante Vega, 2020) |
+| `[@specth2021]` | (Specht, 2020) |
+| `[@specth2020; @Bedford2021]` | (Specht, 2020; Nicholson, 2021) |
+| `[@Nicholson2020, p. 12]` | (Nicholson, 2020, p. 12) |
+| `[see @Nicholson2020]` | (see Nicholson, 2020) |
+| `[-@Nicholson2020]` | (2020) |
+| `@Nicholson2020` | Nicholson (2020) |
+| `[?pascual dengue]` | searches your library: (Pascual & Cascante Vega, 2027) |
 | `[?pascual 2018, p. 3]` | (Pascual, 2018, p. 3) |
 
 ### Don't know the key? Search with `[?words]`
