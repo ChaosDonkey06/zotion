@@ -46,7 +46,9 @@ RICH_TEXT_BLOCKS = {
     "heading_2", "heading_3", "quote", "callout", "to_do", "toggle",
 }
 HEADINGS = {"heading_1": 1, "heading_2": 2, "heading_3": 3}
-KEY_MARK = re.compile(r"#zotero-([A-Z0-9]{8})\b")
+KEY_MARK = re.compile(r"#zotero-([A-Z0-9]{8})\b")          # an in-text citation's link
+REF_MARK = re.compile(r"#zotero-ref-([A-Z0-9]{8})\b")      # a References entry zotion wrote
+URL_IN_TEXT = re.compile(r"https?://[^\s<>\"]+")
 ITEM_KEY = re.compile(r"^[A-Z0-9]{8}$")
 
 
@@ -217,6 +219,10 @@ def better_bibtex_keys(item_keys: list[str], url: str) -> dict[str, str]:
 
 # --------------------------------------------------------------------------- items
 
+def _norm_ws(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "").replace("\u200b", "")).strip().rstrip("↗").strip()
+
+
 def _fold(s: str) -> str:
     import unicodedata
     s = unicodedata.normalize("NFKD", s or "")
@@ -252,6 +258,23 @@ class Library:
             for ck in citekeys(i):
                 self.by_cite[ck] = i
                 self.by_cite.setdefault(ck.lower(), i)
+
+    def labels(self) -> dict[str, dict]:
+        """'Pascual & Cascante Vega, 2020' -> item, to read back citations that older
+        versions formatted (their extra papers' links were dropped by Notion)."""
+        if not hasattr(self, "_labels"):
+            self._labels = {}
+            for it in self.by_key.values():
+                a, y = _split_citation(it.get("citation") or "")
+                if a and y:
+                    self._labels.setdefault(f"{a}, {y}", it)
+        return self._labels
+
+    def bib_texts(self) -> set[str]:
+        """Every item's References text, to recognise entries older versions wrote."""
+        if not hasattr(self, "_bib_texts"):
+            self._bib_texts = {_norm_ws(strip_html(it.get("bib"))) for it in self.by_key.values() if it.get("bib")}
+        return self._bib_texts
 
     def resolve(self, key: str) -> dict | None:
         return self.by_key.get(key) or self.by_cite.get(key) or self.by_cite.get(key.lower())
@@ -398,6 +421,23 @@ def _split_citation(citation_html: str) -> tuple[str, str]:
     return inner, ""
 
 
+def citation_segments(parts: list[tuple[str, bool, dict, str | None]]) -> list[tuple[str, dict | None]]:
+    """'(A, 2020; see B, 2021, p. 4)' as pieces: each author-year is its own piece, tied
+    to its paper, so every paper gets a visible link of its own."""
+    segs: list[tuple[str, dict | None]] = [("(", None)]
+    for n, (prefix, sup, item, loc) in enumerate(parts):
+        if n:
+            segs.append(("; ", None))
+        a, y = _split_citation(item.get("citation") or "")
+        if prefix:
+            segs.append((prefix + " ", None))
+        segs.append(((y if sup else (f"{a}, {y}" if y else a)), item))
+        if loc:
+            segs.append((", " + loc, None))
+    segs.append((")", None))
+    return segs
+
+
 def format_parenthetical(parts: list[tuple[str, bool, dict, str | None]]) -> str:
     """parts: (prefix, suppress_author, item, locator)."""
     pieces = []
@@ -541,6 +581,11 @@ def rewrite_rich_text(rich: list[dict], lib: Library, link_for, picked: dict | N
         m = KEY_MARK.search(href.get("url", "") if isinstance(href, dict) else "")
         if seg.get("type") == "text" and m:
             cited.append(m.group(1))          # an existing, already formatted citation
+            label = seg["text"].get("content", "")
+            if ";" in label:                  # older versions linked "(A; B)" to A only
+                for lbl, it in lib.labels().items():
+                    if lbl in label and it["key"] != m.group(1):
+                        cited.append(it["key"])
         if seg.get("type") != "text":
             new.append(_clean(seg))
             continue
@@ -554,7 +599,7 @@ def rewrite_rich_text(rich: list[dict], lib: Library, link_for, picked: dict | N
             parts, missing = parsed
             unresolved += missing
             if parts and not missing:
-                events.append((bm.start(), bm.end(), format_parenthetical(parts), [p[2] for p in parts]))
+                events.append((bm.start(), bm.end(), citation_segments(parts), [p[2] for p in parts]))
         for sm in SEARCH.finditer(text):
             raw = sm.group(1)
             q, loc = split_search(raw)
@@ -565,7 +610,7 @@ def rewrite_rich_text(rich: list[dict], lib: Library, link_for, picked: dict | N
                     searches[raw] = matches
                     continue
                 item = matches[0]
-            events.append((sm.start(), sm.end(), format_parenthetical([("", False, item, loc)]), [item]))
+            events.append((sm.start(), sm.end(), citation_segments([("", False, item, loc)]), [item]))
         taken = [(s, e) for s, e, *_ in events]
         for nm in BARE.finditer(text):
             if any(s <= nm.start() < e for s, e in taken):
@@ -574,16 +619,13 @@ def rewrite_rich_text(rich: list[dict], lib: Library, link_for, picked: dict | N
             item = lib.resolve(key)
             if item:                          # unresolved bare @words are left alone (emails, handles)
                 end = nm.start() + 1 + len(key)
-                events.append((nm.start(), end, format_narrative(item), [item]))
-        for start, end, label, items in sorted(events, key=lambda e: e[0]):
+                events.append((nm.start(), end, [(format_narrative(item), item)], [item]))
+        for start, end, pieces, items in sorted(events, key=lambda e: e[0]):
             touched = True
             if start > pos:
                 out.append(_with_text(seg, text[pos:start]))
-            # one link per item would split "(A, 2020; B, 2021)"; link the whole
-            # label to the first item and keep the rest in extra zero-width marks.
-            out.append(_with_text(seg, label, link_for(items[0])))
-            for extra in items[1:]:
-                out.append(_with_text(seg, "\u200b", link_for(extra)))
+            for piece, item in pieces:                 # each paper links to itself
+                out.append(_with_text(seg, piece, link_for(item) if item else None, plain_piece=item is None))
             cited += [i["key"] for i in items]
             pos = end
         if touched:
@@ -605,13 +647,13 @@ def _clean(seg: dict) -> dict:
     return out
 
 
-def _with_text(seg: dict, content: str, link: str | None = None) -> dict:
+def _with_text(seg: dict, content: str, link: str | None = None, plain_piece: bool = False) -> dict:
     s = _clean(seg)
     s["text"] = {"content": content}
     old = (seg.get("text") or {}).get("link")
     if link:
         s["text"]["link"] = {"url": link}
-    elif old:
+    elif old and not plain_piece:
         s["text"]["link"] = old
     return s
 
@@ -904,7 +946,8 @@ def process_page(cfg: Config, notion: "Notion", zot: "Zotero", lib: Library, ref
     heading = cfg.references_heading.strip().lower()
     blocks = fetch_tree(notion, page)
     top = [b for b in blocks if b["_parent"] == page]
-    skip = {b["id"] for b in references_section(top, heading)[1]}
+    known = lib.bib_texts()
+    skip = {b["id"] for b in references_section(top, heading, known)[1]}
     now = now if now is not None else time.time()
 
     # pick lists already on the page: {(source block, search text): {"ids": [...], "item": chosen}}
@@ -978,7 +1021,7 @@ def process_page(cfg: Config, notion: "Notion", zot: "Zotero", lib: Library, ref
     if bibliography and not dry_run:
         res.bibliography_changed = write_bibliography(
             notion, page, [lib.by_key[k] for k in order], cfg, link_for,
-            quiet=settle is not None or ready is not None, top=top)
+            quiet=settle is not None or ready is not None, top=top, known=known)
     return res
 
 
@@ -1286,28 +1329,60 @@ def bibliography_blocks(items: list[dict], link_for, kind: str = "numbered") -> 
     blocks = []
     for it in entries:
         rich = html_to_rich_text(it.get("bib") or "") or rt(strip_html(it.get("citation")))
-        # invisible anchor so the entry links back to its source and can be found again
-        rich += rt("\u200b", link=link_for(it))
+        rich = mark_entry(rich, it, link_for)
         blocks.append({"object": "block", "type": btype, btype: {"rich_text": rich[:100]}})
     return blocks
 
 
-def is_reference_entry(block: dict) -> bool:
+def ref_link(url: str, key: str) -> str:
+    return url.split("#")[0] + f"#zotero-ref-{key}"
+
+
+def mark_entry(rich: list[dict], item: dict, link_for) -> list[dict]:
+    """Tie a References entry to its paper with a link on visible text (Notion drops
+    links on invisible characters): the entry's own DOI or URL, which then opens that
+    same address, or else a small ↗ at the end. The #zotero-ref- marker is how zotion
+    knows the entry is one it wrote."""
+    key = item["key"]
+    for i in range(len(rich) - 1, -1, -1):
+        seg = rich[i]
+        text = seg["text"]["content"]
+        if seg["text"].get("link"):
+            seg["text"]["link"] = {"url": ref_link(seg["text"]["link"]["url"], key)}
+            return rich
+        found = list(URL_IN_TEXT.finditer(text))
+        if found:
+            m = found[-1]
+            url = m.group(0).rstrip(".,;:)")
+            a, b = m.start(), m.start() + len(url)
+            ann = {"annotations": seg["annotations"]} if seg.get("annotations") else {}
+            pieces = []
+            if text[:a]:
+                pieces.append({"type": "text", "text": {"content": text[:a]}, **ann})
+            pieces.append({"type": "text", "text": {"content": url, "link": {"url": ref_link(url, key)}}, **ann})
+            if text[b:]:
+                pieces.append({"type": "text", "text": {"content": text[b:]}, **ann})
+            return rich[:i] + pieces + rich[i + 1:]
+    return rich + rt(" ↗", link=ref_link(link_for(item), key))
+
+
+def is_reference_entry(block: dict, known: set[str] | None = None) -> bool:
     """True only for a References entry zotion wrote itself: a list item or paragraph,
-    with nothing nested in it, ending in zotion's hidden link to the paper. Anything
-    else (your text, subpages, databases, images…) is never edited or removed."""
+    with nothing nested in it, carrying zotion's #zotero-ref- link (or, for entries
+    older versions wrote, whose text is exactly one of your library's references).
+    Anything else (your text, subpages, databases, images…) is never edited or removed."""
     t = block.get("type")
     if t not in LIST_TYPES.values() or block.get("has_children"):
         return False
-    for seg in block.get(t, {}).get("rich_text", []):
-        text = (seg.get("text") or {})
-        url = (text.get("link") or {}).get("url", "")
-        if text.get("content") == "\u200b" and KEY_MARK.search(url):
+    rich = block.get(t, {}).get("rich_text", [])
+    for seg in rich:
+        url = (((seg.get("text") or {}).get("link")) or {}).get("url", "")
+        if REF_MARK.search(url):
             return True
-    return False
+    return bool(known) and _norm_ws(plain(rich)) in known
 
 
-def references_section(top: list[dict], heading: str) -> tuple[dict | None, list[dict]]:
+def references_section(top: list[dict], heading: str, known: set[str] | None = None) -> tuple[dict | None, list[dict]]:
     """The References heading among top-level blocks, and the entries zotion wrote
     under it (up to the next heading of the same or higher level, or a divider).
     Blocks you add there yourself, such as a new subpage, are left out, so they are
@@ -1318,7 +1393,7 @@ def references_section(top: list[dict], heading: str) -> tuple[dict | None, list
             for nb in top[i + 1:]:
                 if (nb["type"] in HEADINGS and HEADINGS[nb["type"]] <= level) or nb["type"] == "divider":
                     break
-                if is_reference_entry(nb):
+                if is_reference_entry(nb, known):
                     body.append(nb)
             return b, body
     return None, []
@@ -1346,7 +1421,8 @@ def _signature(block: dict) -> tuple:
 
 
 def write_bibliography(notion: Notion, page: str, items: list[dict], cfg: Config, link_for,
-                       quiet: bool = False, top: list[dict] | None = None) -> bool:
+                       quiet: bool = False, top: list[dict] | None = None,
+                       known: set[str] | None = None) -> bool:
     """Bring the References section up to date with as few API calls as possible:
     entries that are already right stay, changed ones are edited in place, new ones
     are inserted where they belong. Returns True if the page was changed."""
@@ -1354,7 +1430,7 @@ def write_bibliography(notion: Notion, page: str, items: list[dict], cfg: Config
     say = (lambda *_: None) if quiet else print
     if top is None:
         top = notion.children(page)
-    h, old = references_section(top, cfg.references_heading.strip().lower())
+    h, old = references_section(top, cfg.references_heading.strip().lower(), known)
     blocks = bibliography_blocks(items, link_for, cfg.references_list)
     n = len(blocks)
     if h is None:

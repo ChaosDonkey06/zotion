@@ -6,6 +6,26 @@ the format is based on [Keep a Changelog](https://keepachangelog.com/).
 To update: `pip install --upgrade git+https://github.com/ChaosDonkey06/zotion`, then
 `zotion uninstall-service && zotion install-service` and `zotion install-hotkey`.
 
+## [0.7.7] - 2026-12-21
+
+### Fixed
+- **References were duplicated on every check (introduced in 0.7.6).** zotion marked its
+  entries with a link on an invisible character, and Notion doesn't keep those, so zotion
+  stopped recognising its own entries and added the list again each time. Entries are now
+  marked with a link on visible text: the entry's own DOI or URL (which still opens that
+  address), or a small ↗ at the end. Existing duplicated lists are cleaned up on the next
+  run, by recognising entries whose text is exactly one of your library's references;
+  your own notes and subpages are still never touched.
+- Citations with several papers, like (A, 2020; B, 2021), now link each paper separately.
+  Before, the extra papers relied on the same invisible links and could drop out of
+  References. Citations formatted by older versions are read back from their text, so
+  both papers stay listed.
+- The References list no longer gets rewritten on every check when nothing changed.
+
+### Tests
+- The simulated Notion now drops invisible-only text like the real one, so this kind of
+  bug is caught before release.
+
 ## [0.7.6] - 2026-12-21
 
 ### Fixed
@@ -141,7 +161,8 @@ To update: `pip install --upgrade git+https://github.com/ChaosDonkey06/zotion`, 
 - `zotion find`: look up citekeys.
 - Offline test suite and GitHub Actions on macOS and Linux, Python 3.11-3.13.
 
-[0.7.6]: https://github.com/ChaosDonkey06/zotion/compare/6dce2b0...main
+[0.7.7]: https://github.com/ChaosDonkey06/zotion/compare/1105c7f...main
+[0.7.6]: https://github.com/ChaosDonkey06/zotion/commit/1105c7f
 [0.7.5]: https://github.com/ChaosDonkey06/zotion/commit/6dce2b0
 [0.7.4]: https://github.com/ChaosDonkey06/zotion/commit/d5db73c
 [0.7.3]: https://github.com/ChaosDonkey06/zotion/commit/c03b640

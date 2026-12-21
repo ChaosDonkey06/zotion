@@ -40,6 +40,17 @@ class FakeZotero(z.Zotero):
         return copy.deepcopy(ITEMS), 10
 
 
+def _notion_saves(rich):
+    """Like the real Notion: text that is only invisible characters (a zero-width
+    space) is not kept, links on it included."""
+    out = []
+    for seg in rich:
+        if seg.get("type") == "text" and not seg["text"]["content"].replace("\u200b", ""):
+            continue
+        out.append(dict(seg, plain_text=seg["text"]["content"]) if seg.get("type") == "text" else seg)
+    return out
+
+
 class FakeNotion(z.Notion):
     def __init__(self, cfg, blocks):
         self.blocks = blocks           # parent id -> list of block dicts
@@ -55,8 +66,7 @@ class FakeNotion(z.Notion):
                 for b in lst:
                     if b["id"] == parts[1]:
                         t = b["type"]
-                        b[t]["rich_text"] = [dict(s, plain_text=s["text"]["content"]) if s["type"] == "text" else s
-                                             for s in body[t]["rich_text"]]
+                        b[t]["rich_text"] = _notion_saves(body[t]["rich_text"])
             return {}
         if method == "DELETE":
             for lst in self.blocks.values():
@@ -70,7 +80,7 @@ class FakeNotion(z.Notion):
                 c["id"] = next(self.ids)
                 c["has_children"] = False
                 t = c["type"]
-                c[t]["rich_text"] = [dict(s, plain_text=s["text"]["content"]) for s in c[t]["rich_text"]]
+                c[t]["rich_text"] = _notion_saves(c[t]["rich_text"])
                 new.append(c)
             pos = len(lst) if "after" not in body else [b["id"] for b in lst].index(body["after"]) + 1
             lst[pos:pos] = new
@@ -96,9 +106,9 @@ def para(i, text, link=None):
 
 def zotion_entry(i, text, key, btype="paragraph"):
     """A References entry as zotion writes it: the text, then a hidden link to the paper."""
-    segs = [{"type": "text", "text": {"content": text, "link": None}, "plain_text": text},
-            {"type": "text", "text": {"content": "\u200b", "link": {"url": f"https://doi.org/x#zotero-{key}"}},
-             "plain_text": "\u200b"}]
+    segs = [{"type": "text", "text": {"content": text + " ", "link": None}, "plain_text": text + " "},
+            {"type": "text", "text": {"content": "https://doi.org/x", "link": {"url": f"https://doi.org/x#zotero-ref-{key}"}},
+             "plain_text": "https://doi.org/x"}]
     return {"id": i, "type": btype, "has_children": False, btype: {"rich_text": segs}}
 
 
@@ -117,6 +127,18 @@ def run(tmp_path, blocks, fake_notion=None):
     return fn
 
 
+def first_link(block):
+    for seg in block[block["type"]]["rich_text"]:
+        url = ((seg.get("text") or {}).get("link") or {}).get("url")
+        if url:
+            return url
+
+
+def links(block):
+    return [((x.get("text") or {}).get("link") or {}).get("url") for x in block[block["type"]]["rich_text"]
+            if ((x.get("text") or {}).get("link") or {}).get("url")]
+
+
 def texts(fn):
     return [z.plain(b[b["type"]].get("rich_text", [])) for b in fn.blocks[PAGE]]
 
@@ -131,7 +153,7 @@ def test_end_to_end(tmp_path):
     ]}
     fn = run(tmp_path, blocks)
     t = texts(fn)
-    assert t[0] == "Dengue tracks ENSO (Pascual & Cascante Vega, 2020; Anderson, 1991, p. 4)\u200b. Email me@nyu.edu."
+    assert t[0] == "Dengue tracks ENSO (Pascual & Cascante Vega, 2020; Anderson, 1991, p. 4). Email me@nyu.edu."
     assert t[1] == "As Anderson (1991) showed, and (see 2020). Unknown [@nobody2000]."
     assert t[2] == "References"
     assert t[3].startswith("Anderson, R. (1991). Ecology.")        # sorted, stale zotion entry gone
@@ -139,7 +161,7 @@ def test_end_to_end(tmp_path):
     assert len(t) == 5
     ital = [s for s in fn.blocks[PAGE][3]["numbered_list_item"]["rich_text"] if s.get("annotations", {}).get("italic")]
     assert z.plain(ital) == "Ecology"
-    link = fn.blocks[PAGE][0]["paragraph"]["rich_text"][1]["text"]["link"]["url"]
+    link = first_link(fn.blocks[PAGE][0])
     assert link == "https://doi.org/10.1000/xyz#zotero-AAAA1111"
 
     # re-run: idempotent, and removing a citation drops it from the bibliography
@@ -169,7 +191,7 @@ def test_new_references_section_and_sync(tmp_path):
         fn.blocks[PAGE] = [para("b9", "Again [@anderson1991].")]
         cfg2 = cfg
         z.cmd_cite(cfg2, types.SimpleNamespace(page=PAGE, dry_run=False, no_bibliography=True))
-        url = fn.blocks[PAGE][0]["paragraph"]["rich_text"][1]["text"]["link"]["url"]
+        url = first_link(fn.blocks[PAGE][0])
         assert url.startswith("https://www.notion.so/") and url.endswith("#zotero-BBBB2222")
     finally:
         z.Zotero, z.Notion = orig_z, orig_n
@@ -347,7 +369,7 @@ def test_search_pick_list(tmp_path, monkeypatch):
     assert t[0] == "ENSO matters (Pascual, 2018)."
     assert t[1] == "Next paragraph."                              # list removed
     assert t[2] == "References" and t[3].startswith("Pascual, M. (2018)")
-    link = fn.blocks[PAGE][0]["paragraph"]["rich_text"][1]["text"]["link"]["url"]
+    link = first_link(fn.blocks[PAGE][0])
     assert link.endswith("#zotero-CCCC3333")
 
 
@@ -938,3 +960,105 @@ def test_pick_list_item_with_your_notes_inside_is_kept(tmp_path, monkeypatch):
     fn.blocks[PAGE][0] = para("b1", "ENSO [?pascual cholera].")  # then edited the search
     go()
     assert todo["id"] in [b["id"] for b in fn.blocks[PAGE]]      # that option is kept
+
+
+# ----------------------------------------------------------------- duplicated References (2026-12-21)
+
+def _refs_env(tmp_path, blocks):
+    cfg = z.Config(zotero_api_key="k", zotero_library_id="1", notion_token="t", cache_dir=tmp_path)
+    fn = Calls(cfg, blocks)
+    zot = FakeZotero(cfg)
+    lib = zot.library_index()
+    return fn, (lambda: z.process_page(cfg, fn, zot, lib, {}, PAGE)), lib
+
+
+def test_references_never_duplicate(tmp_path):
+    fn, go, _ = _refs_env(tmp_path, {PAGE: [para("b1", "Cite [@pascual2020] and [@anderson1991].")]})
+    for _ in range(5):
+        go()
+    refs = [t for t in texts(fn)[texts(fn).index("References") + 1:]]
+    assert len(refs) == 2
+    fn.log.clear()
+    go()
+    assert fn.log == ["GET"]                     # settled: one read, no writes at all
+
+
+def test_duplicated_list_from_older_version_is_cleaned(tmp_path):
+    """The state the bug left behind: each reference repeated many times, without
+    any marker (Notion dropped it), plus your own note and a subpage."""
+    lib_texts = {}
+    for it in ITEMS[:2]:
+        lib_texts[it["key"]] = z._norm_ws(z.strip_html(it["bib"]))
+    head = {"id": "h1", "type": "heading_1", "has_children": False,
+            "heading_1": {"rich_text": [{"type": "text", "text": {"content": "References"}, "plain_text": "References"}]}}
+    dupes = []
+    for n in range(140):
+        for key, txt in lib_texts.items():
+            b = para(f"d{n}{key}", txt)
+            b["type"], b["numbered_list_item"] = "numbered_list_item", b.pop("paragraph")
+            dupes.append(b)
+    mine = para("mine", "Note to self: add the 2023 update.")
+    sub = {"id": "sub1", "type": "child_page", "has_children": False, "child_page": {"title": "SM"}}
+    fn, go, _ = _refs_env(tmp_path, {PAGE: [para("b1", "Cite [@pascual2020] and [@anderson1991]."), head] + dupes + [mine, sub]})
+    go()
+    t = texts(fn)
+    refs = [x for x in t[t.index("References") + 1:] if x.startswith(("Anderson", "Pascual"))]
+    assert len(refs) == 2                                        # 280 copies back to 2
+    ids = [b["id"] for b in fn.blocks[PAGE]]
+    assert "mine" in ids and "sub1" in ids                       # yours untouched
+    fn.log.clear()
+    go()
+    assert "DELETE" not in fn.log and "PATCH" not in fn.log      # and it stays that way
+
+
+def test_each_paper_in_a_citation_gets_its_own_link(tmp_path):
+    fn, go, _ = _refs_env(tmp_path, {PAGE: [para("b1", "ENSO [@pascual2020; @anderson1991].")]})
+    go()
+    ls = links(fn.blocks[PAGE][0])
+    assert any(u.endswith("#zotero-AAAA1111") for u in ls) and any(u.endswith("#zotero-BBBB2222") for u in ls)
+    for _ in range(2):                                           # both stay listed on later runs
+        go()
+    t = texts(fn)
+    assert len(t[t.index("References") + 1:]) == 2
+
+
+def test_citation_formatted_by_older_version_keeps_both_papers(tmp_path):
+    """Older versions linked "(A; B)" to A only; the link for B was invisible and Notion
+    dropped it. Both papers stay in References."""
+    old = para("b1", "x")
+    old["paragraph"]["rich_text"] = [
+        {"type": "text", "text": {"content": "ENSO "}, "plain_text": "ENSO "},
+        {"type": "text", "text": {"content": "(Pascual & Cascante Vega, 2020; Anderson, 1991)",
+                                  "link": {"url": "https://doi.org/10.1000/xyz#zotero-AAAA1111"}},
+         "plain_text": "(Pascual & Cascante Vega, 2020; Anderson, 1991)"}]
+    fn, go, _ = _refs_env(tmp_path, {PAGE: [old]})
+    go()
+    t = texts(fn)
+    refs = t[t.index("References") + 1:]
+    assert len(refs) == 2 and refs[0].startswith("Anderson") and refs[1].startswith("Pascual")
+
+
+def test_reference_entries_have_a_visible_marker():
+    link_for = lambda it: f"https://doi.org/10.1000/xyz#zotero-{it['key']}"
+    with_url = dict(ITEMS[0], bib='<div class="csl-entry">Pascual, M. (2020). Title. <i>PNAS</i>. https://doi.org/10.1000/xyz</div>')
+    blk = z.bibliography_blocks([with_url], link_for)[0]
+    segs = blk["numbered_list_item"]["rich_text"]
+    linked = [x for x in segs if x["text"].get("link")]
+    assert len(linked) == 1 and linked[0]["text"]["content"] == "https://doi.org/10.1000/xyz"
+    assert linked[0]["text"]["link"]["url"] == "https://doi.org/10.1000/xyz#zotero-ref-AAAA1111"
+    assert z.plain(segs) == "Pascual, M. (2020). Title. PNAS. https://doi.org/10.1000/xyz"   # text unchanged
+    blk = z.bibliography_blocks([ITEMS[1]], link_for)[0]                                     # no URL in it
+    segs = blk["numbered_list_item"]["rich_text"]
+    assert segs[-1]["text"]["content"] == " ↗" and "#zotero-ref-BBBB2222" in segs[-1]["text"]["link"]["url"]
+    assert all(x["text"]["content"].replace("\u200b", "") for x in segs)                    # nothing invisible
+
+
+def test_your_note_with_a_citation_under_references_is_kept(tmp_path):
+    """A note of yours under References that contains a formatted citation is not
+    mistaken for a References entry."""
+    head = {"id": "h1", "type": "heading_2", "has_children": False,
+            "heading_2": {"rich_text": [{"type": "text", "text": {"content": "References"}, "plain_text": "References"}]}}
+    fn, go, _ = _refs_env(tmp_path, {PAGE: [para("b1", "Cite [@pascual2020]."), head,
+                                            para("note", "Also compare [@anderson1991] here.")]})
+    go(); go()
+    assert "note" in [b["id"] for b in fn.blocks[PAGE]]
