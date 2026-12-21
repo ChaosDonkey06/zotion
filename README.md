@@ -154,9 +154,9 @@ switch this off, set `better_bibtex = false` in the config.
 - **Where citations link to:** the paper's page in your Notion references database
   if you've synced it; otherwise the DOI, then the URL, then the Zotero web library.
 - **The References section** is the first top-level heading named "References"
-  (configurable). Everything under it, up to the next heading of the same or
-  higher level or a divider, is replaced. Don't write your own notes there.
-  If the heading doesn't exist, it's added at the end of the page.
+  (configurable). zotion only edits the entries it wrote there itself; subpages,
+  databases and text you add under the heading are left alone. If the heading
+  doesn't exist, it's added at the end of the page.
 - **The list is numbered** (1. 2. 3.) and sorted alphabetically. Set
   `references_list = "bulleted"` or `"plain"` in the config for bullets or plain paragraphs.
 - **Formatting comes from Zotero's citation server**, so italics and the chosen

@@ -912,8 +912,9 @@ def process_page(cfg: Config, notion: "Notion", zot: "Zotero", lib: Library, ref
     for b in blocks:
         mk = _pick_marker(b)
         if mk:
-            g = groups.setdefault((mk[0], mk[2]), {"ids": [], "item": None})
+            g = groups.setdefault((mk[0], mk[2]), {"ids": [], "blocks": [], "item": None})
             g["ids"].append(b["id"])
+            g["blocks"].append(b)
             if b["to_do"].get("checked") and mk[1] != "MORE" and mk[1] in lib.by_key:
                 g["item"] = lib.by_key[mk[1]]
     pick_ids = {i for g in groups.values() for i in g["ids"]}
@@ -968,8 +969,8 @@ def process_page(cfg: Config, notion: "Notion", zot: "Zotero", lib: Library, ref
     for k, g in groups.items():
         if k in keep_groups or dry_run:
             continue
-        for i in g["ids"]:
-            notion.call("DELETE", f"/blocks/{i}")
+        for blk in g["blocks"]:
+            safe_delete(notion, blk, "pick list no longer needed")
         res.edits += 1
 
     order = list(dict.fromkeys(k for k in cited if k in lib.by_key))
@@ -1291,18 +1292,50 @@ def bibliography_blocks(items: list[dict], link_for, kind: str = "numbered") -> 
     return blocks
 
 
+def is_reference_entry(block: dict) -> bool:
+    """True only for a References entry zotion wrote itself: a list item or paragraph,
+    with nothing nested in it, ending in zotion's hidden link to the paper. Anything
+    else (your text, subpages, databases, images…) is never edited or removed."""
+    t = block.get("type")
+    if t not in LIST_TYPES.values() or block.get("has_children"):
+        return False
+    for seg in block.get(t, {}).get("rich_text", []):
+        text = (seg.get("text") or {})
+        url = (text.get("link") or {}).get("url", "")
+        if text.get("content") == "\u200b" and KEY_MARK.search(url):
+            return True
+    return False
+
+
 def references_section(top: list[dict], heading: str) -> tuple[dict | None, list[dict]]:
-    """The References heading among top-level blocks, and the blocks under it:
-    everything up to the next heading of the same or higher level, or a divider."""
+    """The References heading among top-level blocks, and the entries zotion wrote
+    under it (up to the next heading of the same or higher level, or a divider).
+    Blocks you add there yourself, such as a new subpage, are left out, so they are
+    never touched."""
     for i, b in enumerate(top):
         if b["type"] in HEADINGS and plain(b[b["type"]]["rich_text"]).strip().lower() == heading:
             level, body = HEADINGS[b["type"]], []
             for nb in top[i + 1:]:
                 if (nb["type"] in HEADINGS and HEADINGS[nb["type"]] <= level) or nb["type"] == "divider":
                     break
-                body.append(nb)
+                if is_reference_entry(nb):
+                    body.append(nb)
             return b, body
     return None, []
+
+
+NEVER_DELETE = {"child_page", "child_database", "synced_block", "link_to_page", "table", "column_list"}
+
+
+def safe_delete(notion: "Notion", block: dict, why: str) -> bool:
+    """Delete one block zotion created. Refuses pages, databases and anything with
+    content nested inside, whatever the caller thinks, and logs every deletion."""
+    if block.get("type") in NEVER_DELETE or block.get("has_children"):
+        log(f"refused to delete a {block.get('type')} block ({block.get('id')}): {why}")
+        return False
+    notion.call("DELETE", f"/blocks/{block['id']}")
+    log(f"deleted {block.get('type')} {block.get('id')}: {why}")
+    return True
 
 
 def _signature(block: dict) -> tuple:
@@ -1357,10 +1390,10 @@ def write_bibliography(notion: Notion, page: str, items: list[dict], cfg: Config
                 notion.call("PATCH", f"/blocks/{old[i]['id']}", {t: {"rich_text": blocks[j][t]["rich_text"]}})
                 prev = old[i]["id"]
             else:
-                notion.call("DELETE", f"/blocks/{old[i]['id']}")
+                safe_delete(notion, old[i], "outdated References entry")
                 insert([blocks[j]])
         for i in range(i1 + len(pairs), i2):
-            notion.call("DELETE", f"/blocks/{old[i]['id']}")
+            safe_delete(notion, old[i], "reference no longer cited")
         if j1 + len(pairs) < j2:
             insert(blocks[j1 + len(pairs):j2])
     say(f"Updated {cfg.references_heading}: {n} entr{'y' if n == 1 else 'ies'}.")

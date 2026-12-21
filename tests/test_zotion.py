@@ -94,6 +94,14 @@ def para(i, text, link=None):
     return {"id": i, "type": "paragraph", "has_children": False, "paragraph": {"rich_text": [seg]}}
 
 
+def zotion_entry(i, text, key, btype="paragraph"):
+    """A References entry as zotion writes it: the text, then a hidden link to the paper."""
+    segs = [{"type": "text", "text": {"content": text, "link": None}, "plain_text": text},
+            {"type": "text", "text": {"content": "\u200b", "link": {"url": f"https://doi.org/x#zotero-{key}"}},
+             "plain_text": "\u200b"}]
+    return {"id": i, "type": btype, "has_children": False, btype: {"rich_text": segs}}
+
+
 PAGE = "11111111-2222-3333-4444-555555555555"
 
 
@@ -110,7 +118,7 @@ def run(tmp_path, blocks, fake_notion=None):
 
 
 def texts(fn):
-    return [z.plain(b[b["type"]]["rich_text"]) for b in fn.blocks[PAGE]]
+    return [z.plain(b[b["type"]].get("rich_text", [])) for b in fn.blocks[PAGE]]
 
 
 def test_end_to_end(tmp_path):
@@ -119,14 +127,14 @@ def test_end_to_end(tmp_path):
         para("b2", "As @anderson1991 showed, and [see -@pascual2020]. Unknown [@nobody2000]."),
         {"id": "h1", "type": "heading_2", "has_children": False,
          "heading_2": {"rich_text": [{"type": "text", "text": {"content": "References"}, "plain_text": "References"}]}},
-        para("old", "stale entry"),
+        zotion_entry("old", "Stale, S. (1900). No longer cited.", "ZZZZ9999"),
     ]}
     fn = run(tmp_path, blocks)
     t = texts(fn)
     assert t[0] == "Dengue tracks ENSO (Pascual & Cascante Vega, 2020; Anderson, 1991, p. 4)\u200b. Email me@nyu.edu."
     assert t[1] == "As Anderson (1991) showed, and (see 2020). Unknown [@nobody2000]."
     assert t[2] == "References"
-    assert t[3].startswith("Anderson, R. (1991). Ecology.")        # sorted, stale entry gone
+    assert t[3].startswith("Anderson, R. (1991). Ecology.")        # sorted, stale zotion entry gone
     assert t[4].startswith("Pascual, M., & Cascante Vega, J. (2020)")
     assert len(t) == 5
     ital = [s for s in fn.blocks[PAGE][3]["numbered_list_item"]["rich_text"] if s.get("annotations", {}).get("italic")]
@@ -370,7 +378,7 @@ def test_references_numbered_and_migrates(tmp_path):
         para("b1", "Cite [@anderson1991] and [@pascual2020]."),
         {"id": "h1", "type": "heading_2", "has_children": False,
          "heading_2": {"rich_text": [{"type": "text", "text": {"content": "References"}, "plain_text": "References"}]}},
-        para("old", "Anderson, R. (1991). Ecology."),
+        zotion_entry("old", "Anderson, R. (1991). Ecology.", "BBBB2222"),
     ]}
     fn = run(tmp_path, blocks)
     refs = fn.blocks[PAGE][2:]
@@ -871,3 +879,62 @@ def test_hotkey_concurrent_run_ignored(tmp_path, monkeypatch):
     r, _ = _run_script(tmp_path, cayw, url)
     assert r.returncode == 0 and not [q for q in calls if "probe" not in q]
     assert "another citation is in progress" in (tmp_path / "cite.log").read_text(encoding="utf-8")
+
+
+# ----------------------------------------------------------------- never delete your content
+
+def _page_with_refs(extra):
+    head = {"id": "h1", "type": "heading_2", "has_children": False,
+            "heading_2": {"rich_text": [{"type": "text", "text": {"content": "References"}, "plain_text": "References"}]}}
+    return {PAGE: [para("b1", "Cite [@anderson1991]."), head,
+                   zotion_entry("r1", "Old, O. (1999). Gone.", "ZZZZ9999", "numbered_list_item")] + extra}
+
+
+def test_subpage_under_references_is_never_deleted(tmp_path):
+    """The reported bug: a new subpage lands under References (Notion adds it at the
+    bottom of the page) and zotion moved it to Trash."""
+    sub = {"id": "sub1", "type": "child_page", "has_children": False, "child_page": {"title": "SM"}}
+    db = {"id": "db1", "type": "child_database", "has_children": False, "child_database": {"title": "Data"}}
+    mine = para("mine", "My own note under References.")
+    fn = Calls(z.Config(zotero_api_key="k", zotero_library_id="1", notion_token="t", cache_dir=tmp_path),
+               _page_with_refs([sub, mine, db]))
+    cfg = z.Config(zotero_api_key="k", zotero_library_id="1", notion_token="t", cache_dir=tmp_path)
+    zot = FakeZotero(cfg)
+    z.process_page(cfg, fn, zot, zot.library_index(), {}, PAGE)
+    ids = [b["id"] for b in fn.blocks[PAGE]]
+    assert "sub1" in ids and "db1" in ids and "mine" in ids    # your subpage, database and text stay
+    assert not any(t.startswith("Old, O.") for t in texts(fn))  # zotion's own stale entry is replaced
+    refs = [t for t in texts(fn) if t.startswith("Anderson, R. (1991)")]
+    assert len(refs) == 1
+    for _ in range(2):                                          # and nothing changes on later runs
+        fn.log.clear()
+        z.process_page(cfg, fn, zot, zot.library_index(), {}, PAGE)
+        assert "DELETE" not in fn.log and [b["id"] for b in fn.blocks[PAGE] if b["id"] in ("sub1", "db1", "mine")] == ["sub1", "mine", "db1"]
+
+
+def test_safe_delete_refuses_pages_and_nested_blocks(tmp_path):
+    cfg = z.Config(zotero_api_key="k", zotero_library_id="1", notion_token="t", cache_dir=tmp_path)
+    fn = Calls(cfg, {PAGE: []})
+    assert not z.safe_delete(fn, {"id": "p", "type": "child_page", "child_page": {}}, "test")
+    assert not z.safe_delete(fn, {"id": "d", "type": "child_database", "child_database": {}}, "test")
+    assert not z.safe_delete(fn, {"id": "t", "type": "toggle", "has_children": True, "toggle": {}}, "test")
+    assert fn.log == []                                         # no API call was made
+
+
+def test_is_reference_entry():
+    assert z.is_reference_entry(zotion_entry("a", "X (2020).", "AAAA1111", "numbered_list_item"))
+    assert not z.is_reference_entry(para("p", "My notes about Anderson 1991"))
+    assert not z.is_reference_entry({"id": "s", "type": "child_page", "child_page": {"title": "x"}})
+    nested = zotion_entry("n", "X (2020).", "AAAA1111")
+    nested["has_children"] = True
+    assert not z.is_reference_entry(nested)
+
+
+def test_pick_list_item_with_your_notes_inside_is_kept(tmp_path, monkeypatch):
+    fn, go = _search_env(tmp_path, monkeypatch, {PAGE: [para("b1", "ENSO [?pascual].")]})
+    go()
+    todo = next(b for b in fn.blocks[PAGE] if b["type"] == "to_do")
+    todo["has_children"] = True                                  # you nested something under an option
+    fn.blocks[PAGE][0] = para("b1", "ENSO [?pascual cholera].")  # then edited the search
+    go()
+    assert todo["id"] in [b["id"] for b in fn.blocks[PAGE]]      # that option is kept

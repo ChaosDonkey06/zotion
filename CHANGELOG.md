@@ -6,6 +6,21 @@ the format is based on [Keep a Changelog](https://keepachangelog.com/).
 To update: `pip install --upgrade git+https://github.com/ChaosDonkey06/zotion`, then
 `zotion uninstall-service && zotion install-service` and `zotion install-hotkey`.
 
+## [0.7.6] - 2026-12-21
+
+### Fixed
+- **zotion could move pages to Trash.** A new subpage added at the bottom of a page lands
+  under the References heading, and zotion removed anything there that wasn't a reference
+  entry, which for a subpage means sending it to Trash. Text you typed below References
+  was removed the same way. Now zotion only edits or removes the References entries it
+  wrote itself (each carries a hidden link to its paper); your subpages, databases and
+  text are never touched.
+- As a second guard, zotion refuses to delete any page, database, synced block, table,
+  column layout, or block with content nested inside it.
+
+### Added
+- Every block zotion deletes is logged in `~/Library/Logs/zotion.log`.
+
 ## [0.7.5] - 2026-12-19
 
 ### Fixed
@@ -126,6 +141,7 @@ To update: `pip install --upgrade git+https://github.com/ChaosDonkey06/zotion`, 
 - `zotion find`: look up citekeys.
 - Offline test suite and GitHub Actions on macOS and Linux, Python 3.11-3.13.
 
+[0.7.6]: https://github.com/ChaosDonkey06/zotion/compare/6dce2b0...main
 [0.7.5]: https://github.com/ChaosDonkey06/zotion/commit/6dce2b0
 [0.7.4]: https://github.com/ChaosDonkey06/zotion/commit/d5db73c
 [0.7.3]: https://github.com/ChaosDonkey06/zotion/commit/c03b640
