@@ -6,9 +6,9 @@ on run
 
 	set envs to ""
 	if (do shell script "test -f " & quoted form of confPath & " && echo yes || echo no") is "no" then
-		set zKey to my ask("Your Zotero API key" & return & return & "Create one at zotero.org/settings/keys: click 'Create new private key' (read-only access is enough).", "https://www.zotero.org/settings/keys", true)
-		set zId to my ask("Your Zotero userID" & return & return & "It's the number shown on the same page: 'Your userID for use in API calls is ...'.", "https://www.zotero.org/settings/keys", false)
-		set nTok to my ask("Your Notion integration secret (it starts with ntn_)" & return & return & "Create an internal integration at notion.so/profile/integrations and copy its secret. Then, in Notion, open the page that holds your writing, click ... > Connections and add the integration.", "https://www.notion.so/profile/integrations", true)
+		set zKey to my promptFor("Your Zotero API key" & return & return & "Create one at zotero.org/settings/keys: click 'Create new private key' (read-only access is enough).", "https://www.zotero.org/settings/keys", true)
+		set zId to my promptFor("Your Zotero userID" & return & return & "It's the number shown on the same page: 'Your userID for use in API calls is ...'.", "https://www.zotero.org/settings/keys", false)
+		set nTok to my promptFor("Your Notion integration secret (it starts with ntn_)" & return & return & "Create an internal integration at notion.so/profile/integrations and copy its secret. Then, in Notion, open the page that holds your writing, click ... > Connections and add the integration.", "https://www.notion.so/profile/integrations", true)
 		set envs to "ZOTERO_API_KEY=" & quoted form of zKey & " ZOTERO_LIBRARY_ID=" & quoted form of zId & " NOTION_TOKEN=" & quoted form of nTok & " "
 	end if
 
@@ -28,7 +28,7 @@ on run
 	if button returned of r is "Open Shortcuts" then tell application "Shortcuts" to activate
 end run
 
-on ask(prompt, helpURL, secret)
+on promptFor(prompt, helpURL, secret)
 	repeat
 		if secret then
 			set r to display dialog prompt default answer "" buttons {"Cancel", "Open page", "OK"} default button "OK" with title "Install zotion" with hidden answer
@@ -41,4 +41,4 @@ on ask(prompt, helpURL, secret)
 			return text returned of r
 		end if
 	end repeat
-end ask
+end promptFor
