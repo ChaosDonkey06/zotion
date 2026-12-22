@@ -26,7 +26,7 @@ jobs:
           codesign --verify --deep "/tmp/zdmg/Install zotion.app"
           "$RES/zotion/zotion" --version
           export HOME="$RUNNER_TEMP/home"; mkdir -p "$HOME"
-          # a fake key: the bundled program must reach Zotero over HTTPS and be told no
+          # fake keys: the bundled program must reach Zotero or Notion over HTTPS and be told no
           set +e
           ZOTERO_API_KEY=notakey ZOTERO_LIBRARY_ID=1 NOTION_TOKEN=ntn_fake ZOTION_SKIP_SERVICE=1 \
             bash "$RES/install.sh" "$RES/zotion" 2> err.txt
@@ -34,7 +34,7 @@ jobs:
           set -e
           cat err.txt
           test "$code" = 4
-          grep -q "Zotero key rejected" err.txt
+          grep -Eq "Zotero key rejected|Notion token rejected" err.txt
           # install without the online check: everything lands where it should
           ZOTION_SKIP_CHECK=1 ZOTION_SKIP_SERVICE=1 bash "$RES/install.sh" "$RES/zotion"
           test -x "$HOME/Library/Application Support/zotion/zotion"
