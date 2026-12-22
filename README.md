@@ -1,6 +1,9 @@
 # zotion: cite your Zotero library inside Notion
 
+[![works with Zotero 7](https://img.shields.io/badge/works%20with-Zotero%207-CC2936)](https://www.zotero.org)
+[![works with Notion](https://img.shields.io/badge/works%20with-Notion-000000)](https://www.notion.so)
 [![tests](https://github.com/ChaosDonkey06/zotion/actions/workflows/tests.yml/badge.svg)](https://github.com/ChaosDonkey06/zotion/actions/workflows/tests.yml)
+[![Sponsor](https://img.shields.io/badge/sponsor-%E2%9D%A4-EA4AAA?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/ChaosDonkey06)
 
 Type `[@citekey]` while you write in Notion, run one command, and get formatted
 in-text citations plus a sorted References list, the way the Zotero Word plugin
@@ -272,6 +275,13 @@ The tests run against simulated Zotero and Notion APIs, so they need no keys or 
 [Notero](https://github.com/dvanoni/notero) is a Zotero plugin that syncs items into a
 Notion database. zotion adds in-text citations and a bibliography inside your pages,
 and can also sync to a database.
+
+## Support
+
+zotion is free. If it saves you time, you can support its development by
+[sponsoring on GitHub](https://github.com/sponsors/ChaosDonkey06).
+
+zotion is an independent project, not made by or affiliated with Zotero or Notion.
 
 ## Changes
 
