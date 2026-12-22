@@ -1279,6 +1279,54 @@ few words in Zotero's search bar, press Enter. The citation appears right away.
 Keep `zotion install-service` running so citations are formatted and linked.""")
 
 
+def cmd_check(cfg: Config, args):
+    """Check each connection zotion needs, in plain words. Exit code 1 if a required one fails."""
+    ok = True
+
+    def line(good: bool, text: str, required: bool = True):
+        nonlocal ok
+        print(("  ✓ " if good else ("  ✗ " if required else "  – ")) + text)
+        if required and not good:
+            ok = False
+
+    s = requests.Session()
+    zot = Zotero(cfg)
+    try:
+        r = zot.s.get(f"https://api.zotero.org/keys/{cfg.zotero_api_key}", timeout=15)
+        good = r.status_code == 200
+        line(good, "Zotero key works" if good else f"Zotero key rejected (HTTP {r.status_code}): check zotero_api_key")
+        if good:
+            r2 = zot.s.get(zot.base + "/items/top", params={"limit": 1, "format": "keys"}, timeout=15)
+            line(r2.status_code == 200, "Zotero library found" if r2.status_code == 200 else
+                 f"Zotero library {cfg.zotero_library_id} not reachable (HTTP {r2.status_code}): check zotero_library_id")
+    except requests.RequestException as e:
+        line(False, f"Can't reach zotero.org: {e}")
+    if cfg.notion_token:
+        try:
+            r = s.get("https://api.notion.com/v1/users/me", timeout=15,
+                      headers={"Authorization": f"Bearer {cfg.notion_token}", "Notion-Version": NOTION_VERSION})
+            line(r.status_code == 200, "Notion token works" if r.status_code == 200 else
+                 f"Notion token rejected (HTTP {r.status_code}): check notion_token")
+        except requests.RequestException as e:
+            line(False, f"Can't reach Notion: {e}")
+    else:
+        line(False, "No notion_token in the config")
+    local = requests.Session()
+    local.trust_env = False
+    try:
+        r = local.post(cfg.better_bibtex_url, timeout=3, json={"jsonrpc": "2.0", "id": 1, "method": "api.ready"})
+        line(r.status_code == 200, "Better BibTeX answers (Zotero is open)" if r.status_code == 200 else
+             "Zotero is open but Better BibTeX isn't installed", required=False)
+    except requests.RequestException:
+        line(False, "Zotero isn't open (needed for Better BibTeX keys and the citation shortcut)", required=False)
+    try:
+        good = local.get(f"http://127.0.0.1:{cfg.local_port}/ping", timeout=2).text == "zotion"
+    except requests.RequestException:
+        good = False
+    line(good, "Live mode is running" if good else "Live mode isn't running (zotion install-service)", required=False)
+    sys.exit(0 if ok else 1)
+
+
 LABEL = "com.zotion.watch"
 
 
@@ -1292,7 +1340,9 @@ def cmd_install_service(cfg: Config, args):
     install_cite_script()                     # keep the hotkey script in step with this version
     plist = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
     logf = Path.home() / "Library/Logs/zotion.log"
-    prog = [sys.executable, "-m", "zotion", "--config", str(cfg.source_path),
+    # the bundled Mac app is its own program; a pip install runs through Python
+    run = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "zotion"]
+    prog = [*run, "--config", str(cfg.source_path),
             "watch", "--interval", str(args.interval), "--fast", str(args.fast), "--quiet", str(args.quiet)]
     plist.parent.mkdir(parents=True, exist_ok=True)
     plist.write_bytes(plistlib.dumps({
@@ -1480,7 +1530,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="zotion", description=__doc__.split("\n\n")[0])
     ap.add_argument("--config", help="path to zotion.toml")
     ap.add_argument("--style", help="CSL style id, e.g. apa, nature, chicago-author-date")
+    from zotion import __version__
+    ap.add_argument("--version", action="version", version=f"zotion {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("check", help="check that zotion can reach Zotero, Notion and Better BibTeX")
+    s.set_defaults(fn=cmd_check)
 
     s = sub.add_parser("setup", help="create the References database in Notion")
     s.add_argument("--parent", required=True, help="Notion page URL or id to hold the database")

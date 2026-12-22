@@ -1062,3 +1062,53 @@ def test_your_note_with_a_citation_under_references_is_kept(tmp_path):
                                             para("note", "Also compare [@anderson1991] here.")]})
     go(); go()
     assert "note" in [b["id"] for b in fn.blocks[PAGE]]
+
+
+# ----------------------------------------------------------------- zotion check
+
+def _fake_http(monkeypatch, zotero_ok=True, notion_ok=True, bbt=True, live=True):
+    class R:
+        def __init__(self, code, text=""):
+            self.status_code, self.text = code, text
+
+    def get(self, url, **kw):
+        if "api.zotero.org/keys/" in url:
+            return R(200 if zotero_ok else 403)
+        if "api.zotero.org" in url:
+            return R(200)
+        if "api.notion.com" in url:
+            return R(200 if notion_ok else 401)
+        if url.endswith("/ping"):
+            if not live:
+                raise z.requests.ConnectionError("refused")
+            return R(200, "zotion")
+        raise AssertionError(url)
+
+    def post(self, url, **kw):
+        if not bbt:
+            raise z.requests.ConnectionError("refused")
+        return R(200)
+    monkeypatch.setattr(z.requests.Session, "get", get)
+    monkeypatch.setattr(z.requests.Session, "post", post)
+
+
+def _check(tmp_path, capsys):
+    cfg = z.Config(zotero_api_key="k", zotero_library_id="1", notion_token="ntn_x", cache_dir=tmp_path)
+    with pytest.raises(SystemExit) as e:
+        z.cmd_check(cfg, types.SimpleNamespace())
+    return e.value.code, capsys.readouterr().out
+
+
+def test_check_all_good(tmp_path, monkeypatch, capsys):
+    _fake_http(monkeypatch)
+    code, out = _check(tmp_path, capsys)
+    assert code == 0 and out.count("✓") == 5
+
+
+def test_check_bad_key_fails_but_zotero_closed_does_not(tmp_path, monkeypatch, capsys):
+    _fake_http(monkeypatch, zotero_ok=False, bbt=False, live=False)
+    code, out = _check(tmp_path, capsys)
+    assert code == 1 and "Zotero key rejected (HTTP 403)" in out
+    _fake_http(monkeypatch, bbt=False, live=False)
+    code, out = _check(tmp_path, capsys)
+    assert code == 0 and "Zotero isn't open" in out          # optional things don't fail the check

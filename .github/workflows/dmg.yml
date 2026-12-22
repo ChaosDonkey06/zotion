@@ -1,0 +1,61 @@
+name: macOS installer (.dmg)
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  dmg:
+    runs-on: macos-latest          # Apple silicon
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build
+        run: |
+          pip install pyinstaller .
+          packaging/macos/build_dmg.sh
+      - name: Test the disk image like a user would
+        run: |
+          set -x
+          DMG=$(ls dist/*.dmg)
+          hdiutil attach "$DMG" -nobrowse -mountpoint /tmp/zdmg
+          RES="/tmp/zdmg/Install zotion.app/Contents/Resources"
+          codesign --verify --deep "/tmp/zdmg/Install zotion.app"
+          "$RES/zotion/zotion" --version
+          export HOME="$RUNNER_TEMP/home"; mkdir -p "$HOME"
+          # a fake key: the bundled program must reach Zotero over HTTPS and be told no
+          set +e
+          ZOTERO_API_KEY=notakey ZOTERO_LIBRARY_ID=1 NOTION_TOKEN=ntn_fake ZOTION_SKIP_SERVICE=1 \
+            bash "$RES/install.sh" "$RES/zotion" 2> err.txt
+          code=$?
+          set -e
+          cat err.txt
+          test "$code" = 4
+          grep -q "Zotero key rejected" err.txt
+          # install without the online check: everything lands where it should
+          ZOTION_SKIP_CHECK=1 ZOTION_SKIP_SERVICE=1 bash "$RES/install.sh" "$RES/zotion"
+          test -x "$HOME/Library/Application Support/zotion/zotion"
+          "$HOME/.local/bin/zotion" --version
+          test "$(stat -f %Lp "$HOME/.config/zotion/config.toml")" = 600
+          grep -q "zotion-cite" "$HOME/.local/bin/zotion-cite"
+          ZOTION_SKIP_SERVICE=1 bash "/tmp/zdmg/Uninstall zotion.app/Contents/Resources/uninstall.sh"
+          test ! -e "$HOME/Library/Application Support/zotion" && test ! -e "$HOME/.local/bin/zotion"
+          test -f "$HOME/.config/zotion/config.toml"
+          hdiutil detach /tmp/zdmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zotion-dmg
+          path: dist/*.dmg
+      - name: Attach to a GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          awk -v v="$V" '$0 ~ "^## \\["v"\\]" {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md > notes.md
+          printf '\n**Install:** download the .dmg below, open it and double-click "Install zotion".\n' >> notes.md
+          gh release create "$GITHUB_REF_NAME" dist/*.dmg --title "zotion $V" --notes-file notes.md \
+            || gh release upload "$GITHUB_REF_NAME" dist/*.dmg --clobber
