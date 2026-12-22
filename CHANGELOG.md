@@ -6,6 +6,19 @@ the format is based on [Keep a Changelog](https://keepachangelog.com/).
 To update: `pip install --upgrade git+https://github.com/ChaosDonkey06/zotion`, then
 `zotion uninstall-service && zotion install-service` and `zotion install-hotkey`.
 
+## [0.8.0] - 2026-12-22
+
+### Added
+- **Mac installer (.dmg).** Open it and double-click "Install zotion": it installs zotion
+  with its own Python (no conda or pip needed), asks for your Zotero key, Zotero userID
+  and Notion secret, checks them, starts live mode and installs the citation-shortcut
+  script. Running a newer installer updates zotion and keeps your settings. "Uninstall
+  zotion" removes it (your settings stay in `~/.config/zotion`). Each release on GitHub
+  carries the .dmg, built and tested automatically on a Mac. Apple silicon Macs.
+- `zotion check`: checks that zotion can reach Zotero, Notion and Better BibTeX, and
+  whether live mode is running, in plain words.
+- `zotion --version`.
+
 ## [0.7.7] - 2026-12-21
 
 ### Fixed
@@ -161,7 +174,8 @@ To update: `pip install --upgrade git+https://github.com/ChaosDonkey06/zotion`, 
 - `zotion find`: look up citekeys.
 - Offline test suite and GitHub Actions on macOS and Linux, Python 3.11-3.13.
 
-[0.7.7]: https://github.com/ChaosDonkey06/zotion/compare/1105c7f...main
+[0.8.0]: https://github.com/ChaosDonkey06/zotion/releases/tag/v0.8.0
+[0.7.7]: https://github.com/ChaosDonkey06/zotion/commit/7b57835
 [0.7.6]: https://github.com/ChaosDonkey06/zotion/commit/1105c7f
 [0.7.5]: https://github.com/ChaosDonkey06/zotion/commit/6dce2b0
 [0.7.4]: https://github.com/ChaosDonkey06/zotion/commit/d5db73c

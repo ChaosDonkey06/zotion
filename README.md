@@ -16,7 +16,23 @@ Pascual, R. (2020). Theoretical Ecology. …
 Shanan, J., &  Pei, S. (2022). Climate drivers of health. Epidemiology. https://doi.org/…
 ```
 
-## Install (step by step, macOS)
+## Install on a Mac (easiest)
+
+1. Download the `.dmg` from the latest release:
+   https://github.com/ChaosDonkey06/zotion/releases/latest
+2. Open it and double-click **Install zotion**. The first time, macOS may say it can't
+   check the app (it isn't signed with a paid Apple developer ID): go to **System
+   Settings → Privacy & Security**, scroll down and click **Open Anyway**.
+3. Enter your Zotero key, Zotero userID and Notion secret when asked (where to find
+   them is in step 2 below). zotion checks them, starts live mode and installs the
+   citation-shortcut script; the last dialog shows how to add the shortcut.
+
+No conda or pip needed: the app carries its own Python. Open a newer installer to
+update (your settings are kept), or **Uninstall zotion** to remove it. Run
+`zotion check` in Terminal any time to see whether everything is connected.
+Apple silicon Macs only; on other systems, install with pip as below.
+
+## Install with pip (step by step)
 
 **1. Install the package**
 
