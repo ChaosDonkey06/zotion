@@ -1,7 +1,7 @@
 name: macOS installer (.dmg)
 on:
-  push:
-    tags: ["v*"]
+  release:
+    types: [published]          # you publish a release on GitHub -> its .dmg is built and attached
   workflow_dispatch:
 permissions:
   contents: write
@@ -49,13 +49,8 @@ jobs:
         with:
           name: zotion-dmg
           path: dist/*.dmg
-      - name: Attach to a GitHub release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Attach the .dmg to the release you published
+        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          V="${GITHUB_REF_NAME#v}"
-          awk -v v="$V" '$0 ~ "^## \\["v"\\]" {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md > notes.md
-          printf '\n**Install:** download the .dmg below, open it and double-click "Install zotion".\n' >> notes.md
-          gh release create "$GITHUB_REF_NAME" dist/*.dmg --title "zotion $V" --notes-file notes.md \
-            || gh release upload "$GITHUB_REF_NAME" dist/*.dmg --clobber
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/*.dmg --clobber --repo "$GITHUB_REPOSITORY"
