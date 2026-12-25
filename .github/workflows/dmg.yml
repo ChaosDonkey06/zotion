@@ -13,6 +13,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Use the release's version number
+        if: github.event_name == 'release'
+        run: |
+          V="${{ github.event.release.tag_name }}"; V="${V#v}"
+          sed -i '' -E "s/^version = \".*\"/version = \"$V\"/" pyproject.toml
+          sed -i '' -E "s/^__version__ = \".*\"/__version__ = \"$V\"/" src/zotion/__init__.py
+          grep -E '^version|^__version__' pyproject.toml src/zotion/__init__.py
       - name: Build
         run: |
           pip install pyinstaller .

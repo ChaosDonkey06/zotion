@@ -285,10 +285,11 @@ zotion is an independent project, not made by or affiliated with Zotero or Notio
 
 ## Releasing a new version
 
-Bump `version` in `pyproject.toml` (and `src/zotion/__init__.py`), add the changes to
-`CHANGELOG.md`, push, then on GitHub: **Releases → Draft a new release**, type the new
-tag (e.g. `v0.8.1`) and **Publish**. A Mac builds the .dmg, tests it and attaches it to
-the release within about five minutes.
+Add the changes to `CHANGELOG.md` and push. Then on GitHub: **Releases → Draft a new
+release**, type the new tag (e.g. `v0.8.2`) and **Publish**. A Mac builds the .dmg with
+that version number, tests it and attaches it to the release about five minutes later.
+(Bump `version` in `pyproject.toml` and `src/zotion/__init__.py` too, so pip installs
+report the same number.)
 
 ## Changes
 

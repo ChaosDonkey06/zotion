@@ -6,6 +6,13 @@ the format is based on [Keep a Changelog](https://keepachangelog.com/).
 To update: `pip install --upgrade git+https://github.com/ChaosDonkey06/zotion`, then
 `zotion uninstall-service && zotion install-service` and `zotion install-hotkey`.
 
+## [0.8.1] - 2026-12-24
+
+### Changed
+- The .dmg is built when a release is published on GitHub and attached to it a few
+  minutes later; its version number comes from the release tag.
+- README: "works with Zotero 7" badge, Sponsor button and how to release a new version.
+
 ## [0.8.0] - 2026-12-22
 
 ### Added
@@ -174,6 +181,7 @@ To update: `pip install --upgrade git+https://github.com/ChaosDonkey06/zotion`, 
 - `zotion find`: look up citekeys.
 - Offline test suite and GitHub Actions on macOS and Linux, Python 3.11-3.13.
 
+[0.8.1]: https://github.com/ChaosDonkey06/zotion/releases/tag/v0.8.1
 [0.8.0]: https://github.com/ChaosDonkey06/zotion/releases/tag/v0.8.0
 [0.7.7]: https://github.com/ChaosDonkey06/zotion/commit/7b57835
 [0.7.6]: https://github.com/ChaosDonkey06/zotion/commit/1105c7f
