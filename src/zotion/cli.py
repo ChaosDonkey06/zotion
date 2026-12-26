@@ -1279,6 +1279,71 @@ few words in Zotero's search bar, press Enter. The citation appears right away.
 Keep `zotion install-service` running so citations are formatted and linked.""")
 
 
+ZOTERO_LUA = "https://retorque.re/zotero-better-bibtex/exporting/zotero.lua"
+
+
+def cmd_word(cfg: Config, args):
+    """Export a Notion page to Word, with live Zotero citations."""
+    import shutil
+    import subprocess
+    import tempfile
+    from zotion.word import page_to_markdown
+
+    notion, zot = Notion(cfg), Zotero(cfg)
+    page = notion_id(args.page)
+    meta = notion.call("GET", f"/pages/{page}")
+    title = next((plain(v["title"]) for v in meta.get("properties", {}).values() if v.get("type") == "title"), "") or "Untitled"
+    print(f"Reading “{title}” from Notion…")
+    lib = zot.library_index()
+    md, missing = page_to_markdown(fetch_tree(notion, page), page, title, lib,
+                                   cfg.references_heading.strip().lower(), cfg.style)
+    out = Path(args.output) if args.output else Path(re.sub(r'[\\/:*?"<>|]+', "-", title).strip() + ".docx")
+    if missing:
+        print("! No citation key for: " + ", ".join(sorted(missing)) + " (those stay as plain text). "
+              "Is Zotero open with Better BibTeX?")
+    if args.markdown:
+        out = out.with_suffix(".md")
+        out.write_text(md, encoding="utf-8")
+        print(f"Wrote {out}")
+        return
+
+    pandoc = shutil.which("pandoc")
+    if not pandoc:
+        sys.exit("Needs pandoc: install it with  conda install -c conda-forge pandoc  (or  brew install pandoc), then run this again.")
+    ver = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", subprocess.run([pandoc, "--version"], capture_output=True, text=True).stdout)
+    if ver and tuple(int(x or 0) for x in ver.groups()) < (2, 16, 2):
+        sys.exit("Needs pandoc 2.16.2 or newer: update it (conda update pandoc, or brew upgrade pandoc).")
+    local = requests.Session()
+    local.trust_env = False
+    try:
+        local.post(cfg.better_bibtex_url, timeout=3, json={"jsonrpc": "2.0", "id": 1, "method": "api.ready"}).raise_for_status()
+    except requests.RequestException:
+        sys.exit("Open Zotero (with Better BibTeX) first: it turns each citation into a live Zotero citation.")
+    lua = cfg.cache_dir / "zotero.lua"
+    if not lua.exists() or time.time() - lua.stat().st_mtime > 7 * 86400:
+        try:
+            r = requests.get(ZOTERO_LUA, timeout=30)
+            r.raise_for_status()
+            lua.parent.mkdir(parents=True, exist_ok=True)
+            lua.write_bytes(r.content)
+        except requests.RequestException as e:
+            if not lua.exists():
+                sys.exit(f"Couldn't download Better BibTeX's pandoc filter ({ZOTERO_LUA}): {e}")
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "page.md"
+        src.write_text(md, encoding="utf-8")
+        cmd = [pandoc, "-s", str(src), "-f", "markdown", "-o", str(out.resolve()), f"--lua-filter={lua}"]
+        if args.reference_doc:
+            cmd.append(f"--reference-doc={Path(args.reference_doc).expanduser()}")
+        r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit("pandoc failed:\n" + (r.stderr or r.stdout))
+    n = len(re.findall(r"@[\w:.\-/]+", md))
+    print(f"Wrote {out} with {n} live Zotero citation(s).\n"
+          "In Word: Zotero tab → Document Preferences → OK (once), then Refresh.\n"
+          "Then Add/Edit Bibliography where the references should go.")
+
+
 def cmd_check(cfg: Config, args):
     """Check each connection zotion needs, in plain words. Exit code 1 if a required one fails."""
     ok = True
@@ -1536,6 +1601,13 @@ def main(argv=None):
 
     s = sub.add_parser("check", help="check that zotion can reach Zotero, Notion and Better BibTeX")
     s.set_defaults(fn=cmd_check)
+
+    s = sub.add_parser("word", help="export a Notion page to Word (.docx) with live Zotero citations")
+    s.add_argument("page", help="Notion page URL or id")
+    s.add_argument("-o", "--output", help="file to write (default: the page title + .docx)")
+    s.add_argument("--reference-doc", help="a .docx whose styles (fonts, margins) the output copies")
+    s.add_argument("--markdown", action="store_true", help="only write the pandoc markdown, for checking")
+    s.set_defaults(fn=cmd_word)
 
     s = sub.add_parser("setup", help="create the References database in Notion")
     s.add_argument("--parent", required=True, help="Notion page URL or id to hold the database")

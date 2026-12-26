@@ -1112,3 +1112,114 @@ def test_check_bad_key_fails_but_zotero_closed_does_not(tmp_path, monkeypatch, c
     _fake_http(monkeypatch, bbt=False, live=False)
     code, out = _check(tmp_path, capsys)
     assert code == 0 and "Zotero isn't open" in out          # optional things don't fail the check
+
+
+# ----------------------------------------------------------------- zotion word (Word export)
+
+def _formatted_page(tmp_path, monkeypatch):
+    """A page as it looks in Notion after zotion formatted it."""
+    monkeypatch.setattr(z, "better_bibtex_keys", lambda keys, url: {"AAAA1111": "pascual_climate_2020",
+                                                                     "CCCC3333": "pascual_cholera_2018"})
+    monkeypatch.setattr(sys.modules[__name__], "ITEMS", ITEMS + [EXTRA])
+    h = lambda i, n, t: {"id": i, "type": f"heading_{n}", "has_children": False,
+                         f"heading_{n}": {"rich_text": [{"type": "text", "text": {"content": t}, "plain_text": t}]}}
+    rich = lambda *segs: [dict(x, plain_text=x.get("text", {}).get("content", "")) for x in segs]
+    eq_para = {"id": "eq", "type": "paragraph", "has_children": False, "paragraph": {"rich_text": rich(
+        {"type": "text", "text": {"content": "Incidence "}},
+        {"type": "equation", "equation": {"expression": "I_t = \\beta S I"}, "plain_text": "I_t = β S I"},
+        {"type": "text", "text": {"content": " grows "}, "annotations": {"bold": True}},
+        {"type": "text", "text": {"content": "fast"}, "annotations": {"italic": True}},
+        {"type": "text", "text": {"content": " [not a cite] 5$."}})}}
+    blocks = {PAGE: [
+        h("h1", 1, "Introduction"),
+        para("p1", "Dengue tracks ENSO [@pascual2020; @anderson1991, p. 4]."),
+        para("p2", "As @anderson1991 showed, and [see -@CCCC3333]."),
+        eq_para,
+        para("p3", "Mixed [?pascual cholera]."),
+        h("h2", 2, "Methods"),
+        {"id": "n1", "type": "numbered_list_item", "has_children": False,
+         "numbered_list_item": {"rich_text": rich({"type": "text", "text": {"content": "First step"}})}},
+        {"id": "n2", "type": "numbered_list_item", "has_children": False,
+         "numbered_list_item": {"rich_text": rich({"type": "text", "text": {"content": "Second step"}})}},
+    ]}
+    cfg = z.Config(zotero_api_key="k", zotero_library_id="1", notion_token="t", cache_dir=tmp_path)
+    fn = FakeNotion(cfg, blocks)
+    zot = FakeZotero(cfg)
+    lib = zot.library_index()
+    z.process_page(cfg, fn, zot, lib, {}, PAGE)          # format citations + References, as live mode does
+    return fn, lib
+
+
+def test_word_markdown_rebuilds_citations(tmp_path, monkeypatch):
+    from zotion.word import page_to_markdown
+    fn, lib = _formatted_page(tmp_path, monkeypatch)
+    assert "References" in texts(fn) and texts(fn)[1].startswith("Dengue tracks ENSO (Pascual")
+    md, missing = page_to_markdown(z.fetch_tree(fn, PAGE), PAGE, "Paper draft", lib)
+    assert not missing
+    assert "Dengue tracks ENSO [@pascual_climate_2020; @anderson1991, p. 4]." in md   # BBT key, multi-cite, locator
+    assert "As @anderson1991 showed, and [see -@pascual_cholera_2018]." in md         # narrative, prefix, no author
+    assert "Mixed [@pascual_cholera_2018]." in md                                                 # a [?search] that was resolved
+    assert "$I_t = \\beta S I$" in md and "**grows**" in md and "*fast*" in md
+    assert "\\[not a cite\\] 5\\$." in md                                            # literal text stays literal
+    assert "# Introduction" in md and "## Methods" in md and "1. First step" in md and "2. Second step" in md
+    assert "References" not in md and "Ecology." not in md                           # Zotero makes its own list
+    assert md.startswith('---\ntitle: "Paper draft"\nzotero:\n  csl-style: apa\n---')
+
+
+def test_word_older_multi_citation_is_rebuilt(tmp_path, monkeypatch):
+    from zotion.word import citations_to_pandoc
+    _, lib = _formatted_page(tmp_path, monkeypatch)
+    out = citations_to_pandoc("ENSO «C:AAAA1111|(Pascual & Cascante Vega, 2020; Anderson, 1991, p. 4)».", lib, set())
+    # the whole label was linked, brackets included
+    assert out == "ENSO [@pascual_climate_2020; @anderson1991, p. 4]."
+
+
+def test_word_pandoc_sees_real_citations(tmp_path, monkeypatch):
+    """Pandoc reads the exported markdown as citations (the input Better BibTeX's
+    zotero.lua turns into live Zotero fields) and writes a valid .docx."""
+    import json, shutil, subprocess, zipfile
+    if not shutil.which("pandoc"):
+        pytest.skip("pandoc not installed")
+    from zotion.word import page_to_markdown
+    fn, lib = _formatted_page(tmp_path, monkeypatch)
+    md, _ = page_to_markdown(z.fetch_tree(fn, PAGE), PAGE, "Paper draft", lib)
+    src = tmp_path / "p.md"
+    src.write_text(md, encoding="utf-8")
+    ast = json.loads(subprocess.run(["pandoc", str(src), "-f", "markdown", "-t", "json"],
+                                    capture_output=True, text=True, check=True).stdout)
+    cites = []
+
+    def walk(x):
+        if isinstance(x, dict):
+            if x.get("t") == "Cite":
+                cites.append(x["c"][0])
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+    walk(ast)
+    ids = [[c["citationId"] for c in group] for group in cites]
+    assert ["pascual_climate_2020", "anderson1991"] in ids
+    assert ["anderson1991"] in ids and ["pascual_cholera_2018"] in ids
+    first = next(g for g in cites if g[0]["citationId"] == "pascual_climate_2020")
+    assert any(s.get("c") == "4" or "4" in json.dumps(first[1]["citationSuffix"]) for s in first[1]["citationSuffix"])
+    sup = next(g for g in cites if g[0]["citationId"] == "pascual_cholera_2018" and g[0]["citationMode"]["t"] == "SuppressAuthor")
+    assert "see" in json.dumps(sup[0]["citationPrefix"])
+    out = tmp_path / "p.docx"
+    subprocess.run(["pandoc", "-s", str(src), "-o", str(out)], check=True)
+    assert "word/document.xml" in zipfile.ZipFile(out).namelist()
+
+
+def test_word_command_writes_markdown(tmp_path, monkeypatch, capsys):
+    fn, lib = _formatted_page(tmp_path, monkeypatch)
+    meta = {"id": PAGE, "properties": {"title": {"type": "title", "title": [{"plain_text": "Paper: draft"}]}}}
+    orig = fn.call
+    fn.call = lambda m, p, body=None, **kw: meta if (m == "GET" and p.startswith("/pages/")) else orig(m, p, body, **kw)
+    monkeypatch.setattr(z, "Notion", lambda c: fn)
+    monkeypatch.setattr(z, "Zotero", FakeZotero)
+    monkeypatch.chdir(tmp_path)
+    cfg = z.Config(zotero_api_key="k", zotero_library_id="1", notion_token="t", cache_dir=tmp_path)
+    z.cmd_word(cfg, types.SimpleNamespace(page=PAGE, output=None, reference_doc=None, markdown=True))
+    out = tmp_path / "Paper- draft.md"
+    assert out.exists() and "[@pascual_climate_2020; @anderson1991, p. 4]" in out.read_text(encoding="utf-8")

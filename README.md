@@ -111,6 +111,7 @@ creates one; paste the printed id into `notion_database_id` and run `zotion sync
 | Command | What it does |
 |---|---|
 | `zotion find WHO Dengue` | Search your library (instantly, from a local copy) and print the `@citekey` to type |
+| `zotion word <page url>` | Export the page to Word with live Zotero citations |
 | `zotion cite <page url>` | Format every citation on the page and rebuild **References** |
 | `zotion cite <page url> --dry-run` | Preview the changes without writing anything |
 | `zotion sync --collection "Thesis"` | Upsert a collection (or the whole library) into the database |
@@ -219,6 +220,25 @@ Needs Zotero open with Better BibTeX, and the zotion service running
 (`zotion install-service`). If the service isn't running, the shortcut pastes
 `[@key]` instead and zotion formats it later. The shortcut uses the clipboard to
 paste, so it replaces whatever you had copied.
+
+## Export to Word, with live Zotero citations
+
+```bash
+zotion word "https://www.notion.so/your-page-url"
+```
+
+writes `<page title>.docx` next to you. Every citation in it is a real Zotero
+citation, as if you had cited from Word: in Word's Zotero tab, click **Document
+Preferences → OK** once, then **Refresh**, and **Add/Edit Bibliography** where the
+references go (zotion's own References list is left out so Zotero makes its own).
+Headings, lists, bold/italic, equations and tables come along.
+
+Needs [pandoc](https://pandoc.org) 2.16.2 or newer (`conda install -c conda-forge pandoc`
+or `brew install pandoc`) and Zotero open with Better BibTeX: zotion turns each
+formatted citation back into `[@citekey]`, and Better BibTeX's
+[pandoc filter](https://retorque.re/zotero-better-bibtex/exporting/pandoc/) makes the
+Zotero citations. `--reference-doc template.docx` copies a template's fonts and
+margins; `--markdown` writes the intermediate file instead, for checking.
 
 ## Live mode: citations format themselves while you write
 

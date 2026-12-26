@@ -6,6 +6,17 @@ the format is based on [Keep a Changelog](https://keepachangelog.com/).
 To update: `pip install --upgrade git+https://github.com/ChaosDonkey06/zotion`, then
 `zotion uninstall-service && zotion install-service` and `zotion install-hotkey`.
 
+## [0.9.0] - 2026-12-25
+
+### Added
+- **`zotion word <page>`: export a Notion page to Word with live Zotero citations.**
+  Formatted citations are turned back into `[@citekey]` (several papers, page numbers,
+  prefixes, author left out, narrative "Smith (2020)", and citations formatted by older
+  versions), zotion's References list is left out, and pandoc with Better BibTeX's
+  zotero.lua filter writes a .docx whose citations Zotero's Word plugin can refresh and
+  build a bibliography from. Headings, lists, formatting, equations and tables come
+  along. Needs pandoc and Zotero open with Better BibTeX.
+
 ## [0.8.1] - 2026-12-24
 
 ### Changed
@@ -181,6 +192,7 @@ To update: `pip install --upgrade git+https://github.com/ChaosDonkey06/zotion`, 
 - `zotion find`: look up citekeys.
 - Offline test suite and GitHub Actions on macOS and Linux, Python 3.11-3.13.
 
+[0.9.0]: https://github.com/ChaosDonkey06/zotion/releases/tag/v0.9.0
 [0.8.1]: https://github.com/ChaosDonkey06/zotion/releases/tag/v0.8.1
 [0.8.0]: https://github.com/ChaosDonkey06/zotion/releases/tag/v0.8.0
 [0.7.7]: https://github.com/ChaosDonkey06/zotion/commit/7b57835
